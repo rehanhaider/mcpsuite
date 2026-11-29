@@ -30,7 +30,7 @@ The ownership command lets the container's `node` user write to the mounted
 `./data` directory. The entrypoint runs this command without database setup;
 the normal service start performs setup next.
 
-The `mcpsuite` service uses the `mcpsuite/crm` image from Docker Hub. It serves
+The `mcpsuite` service uses the `rehanhaider/mcpsuite-crm` image from Docker Hub. It serves
 the web application, operation API, agent endpoint at `/mcp`, and health check
 at `/healthz` on port 2222. Before exposing it to the internet, follow
 [Put it behind HTTPS](PRODUCTION.md#put-it-behind-https).
@@ -62,10 +62,10 @@ docker compose pull && docker compose up -d
 The Compose file reads the pin with:
 
 ```yaml
-    image: mcpsuite/crm:${MCPSUITE_VERSION:-latest}
+    image: rehanhaider/mcpsuite-crm:${MCPSUITE_VERSION:-latest}
 ```
 
-The example resolves to `mcpsuite/crm:0.1.0`. Release image tags omit the
+The example resolves to `rehanhaider/mcpsuite-crm:0.1.0`. Release image tags omit the
 leading `v` used in Git tags.
 
 ## Update

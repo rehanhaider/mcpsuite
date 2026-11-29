@@ -33,7 +33,7 @@ docker compose up -d
 docker compose logs -f
 ```
 
-Compose runs the published `mcpsuite/crm` image, exposes everything on
+Compose runs the published `rehanhaider/mcpsuite-crm` image, exposes everything on
 `:2222`, and persists SQLite under `./data`. It uses the latest stable release
 unless `MCPSUITE_VERSION=X.Y.Z` in a `.env` file next to `docker-compose.yml`
 pins an exact one; `docker compose config` shows the resolved image. Pull and
@@ -48,7 +48,7 @@ the host):
 
 ```yaml
   mcpsuite-mcp:
-    image: mcpsuite/crm:${MCPSUITE_VERSION:-latest}
+    image: rehanhaider/mcpsuite-crm:${MCPSUITE_VERSION:-latest}
     command: pnpm mcp:http
     ports:
       - "8765:8765"

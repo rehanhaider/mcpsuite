@@ -33,13 +33,13 @@ move the `latest` image tags.
 
 | Registry | Image | When |
 | --- | --- | --- |
-| Docker Hub (canonical) | `docker.io/mcpsuite/crm` | only when Docker Hub secrets are configured |
+| Docker Hub (canonical) | `docker.io/rehanhaider/mcpsuite-crm` | only when Docker Hub secrets are configured |
 | GHCR (mirror) | `ghcr.io/rehanhaider/mcpsuite-crm` | always (uses `GITHUB_TOKEN`) |
 
 Tags per release: `X.Y.Z` and `latest` (stable releases only). The GHCR name
-is `<owner>/mcpsuite-crm` (computed from the repository owner, lowercased) —
-it mirrors the Docker Hub `mcpsuite/crm` shape and attaches to this repo via
-the `org.opencontainers.image.source` label baked into the Dockerfile.
+is `<owner>/mcpsuite-crm` (computed from the repository owner, lowercased),
+the same name as on Docker Hub. It attaches to this repo via the
+`org.opencontainers.image.source` label baked into the Dockerfile.
 
 ## Secrets and variables
 
@@ -48,7 +48,7 @@ the `org.opencontainers.image.source` label baked into the Dockerfile.
 | `GITHUB_TOKEN` | automatic | always present | GHCR push (`packages: write`), release creation (`contents: write`) |
 | `DOCKERHUB_USERNAME` | secret | optional pair | Docker Hub login (the publishing account) |
 | `DOCKERHUB_TOKEN` | secret | optional pair | Docker Hub access token (read/write scope) |
-| `DOCKERHUB_IMAGE` | repo **variable** | optional | overrides the Docker Hub image name (default `mcpsuite/crm`) if the namespace lands elsewhere |
+| `DOCKERHUB_IMAGE` | repo **variable** | optional | overrides the Docker Hub image name (default `rehanhaider/mcpsuite-crm`) |
 
 Secrets behavior (checked in preflight):
 
@@ -57,11 +57,11 @@ Secrets behavior (checked in preflight):
   (mirror-first dormancy; GHCR still publishes).
 - **exactly one** set → preflight fails with a clear error. Fix or remove.
 
-## Claiming Docker Hub (flipping mirror-skip → canonical)
+## Setting up Docker Hub (flipping mirror-skip → canonical)
 
-1. Register the `mcpsuite` namespace on Docker Hub (org or user) and create
-   the `crm` repository. If the name ends up different, set the repo variable
-   `DOCKERHUB_IMAGE` (e.g. `someotherns/crm`).
+1. In the `rehanhaider` Docker Hub account, create the public
+   `mcpsuite-crm` repository. To publish under another name, set the repo
+   variable `DOCKERHUB_IMAGE` (e.g. `someotherns/mcpsuite-crm`).
 2. Create an access token: Docker Hub → Account Settings → Personal access
    tokens → **Read & Write** scope.
 3. In this GitHub repo: Settings → Secrets and variables → Actions → add
