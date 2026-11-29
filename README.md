@@ -51,7 +51,7 @@ docker compose up -d
 
 One container, one process on `:2222`: the web app, the operation API, the
 MCP endpoint for agents (`POST /mcp`) and `GET /healthz`. Persistent state
-lives in `./data`. Compose runs the published `mcpsuite/crm` image, the latest
+lives in `./data`. Compose runs the published `rehanhaider/mcpsuite-crm` image, the latest
 stable release by default. To pin an exact release, put
 `MCPSUITE_VERSION=X.Y.Z` in a `.env` file next to `docker-compose.yml`, then
 run both commands again; they also update an unpinned install. See

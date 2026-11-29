@@ -1,5 +1,5 @@
 # Self-hosting MCP Suite CRM with Docker Compose.
-#   docker compose pull           → fetch the published mcpsuite/crm image
+#   docker compose pull           → fetch the published rehanhaider/mcpsuite-crm image
 #   docker compose up -d          → everything on http://localhost:2222
 # One service, one process: web UI, operation API, MCP for agents (POST /mcp)
 # and health (GET /healthz) all share :2222. All state lives in ./data (one
@@ -16,7 +16,7 @@
 # proxy with TLS in front — see "Put it behind HTTPS" in PRODUCTION.md.
 services:
   mcpsuite:
-    image: mcpsuite/crm:${MCPSUITE_VERSION:-latest}
+    image: rehanhaider/mcpsuite-crm:${MCPSUITE_VERSION:-latest}
     ports:
       - "2222:2222" # web UI + /api + /mcp (agents; per-agent API keys from Admin → Agents) + /healthz
     volumes:

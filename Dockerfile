@@ -3,14 +3,14 @@
 # browser UI, the operation API, POST /mcp for agents, and GET /healthz, all
 # on :2222 (WEB_PORT). SQLite state lives entirely in the /data volume.
 #
-#   docker build -t mcpsuite/crm .
-#   docker run -d -p 2222:2222 -v mcpsuite-data:/data mcpsuite/crm
+#   docker build -t rehanhaider/mcpsuite-crm .
+#   docker run -d -p 2222:2222 -v mcpsuite-data:/data rehanhaider/mcpsuite-crm
 #
 # Scaled deployments can run a SEPARATE stateless MCP HTTP process from this
 # same image with a command override (it listens on MCP_PORT=8765 and serves
 # its own GET /healthz; database setup stays the web service's job):
 #
-#   docker run -d -p 8765:8765 -v mcpsuite-data:/data mcpsuite/crm pnpm mcp:http
+#   docker run -d -p 8765:8765 -v mcpsuite-data:/data rehanhaider/mcpsuite-crm pnpm mcp:http
 #   # compose:  command: pnpm mcp:http    (+ override the healthcheck to
 #   #           probe http://127.0.0.1:8765/healthz)
 # =============================================================================

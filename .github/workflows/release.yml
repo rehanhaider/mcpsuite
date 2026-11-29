@@ -93,7 +93,7 @@ jobs:
 
           OWNER="${GITHUB_REPOSITORY_OWNER,,}"   # GHCR requires lowercase
           GHCR_IMAGE="ghcr.io/${OWNER}/mcpsuite-crm"
-          DOCKERHUB_IMAGE="docker.io/${DOCKERHUB_IMAGE_OVERRIDE:-mcpsuite/crm}"
+          DOCKERHUB_IMAGE="docker.io/${DOCKERHUB_IMAGE_OVERRIDE:-rehanhaider/mcpsuite-crm}"
 
           {
             echo "version=$VERSION"
