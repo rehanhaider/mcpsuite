@@ -87,3 +87,7 @@ See [AGENTS.md](AGENTS.md) for the code architecture and conventions,
 ## License
 
 AGPL-3.0-only. See [LICENSE](LICENSE).
+
+"MCP Suite" and the MCP Suite logo are trademarks of Rehan Haider. The
+licence covers the code, not the name or logo. See
+[TRADEMARKS.md](TRADEMARKS.md) for how you may use them.
