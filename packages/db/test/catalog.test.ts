@@ -516,6 +516,20 @@ describe("lists for one record", () => {
     expect(plans).toHaveLength(2); // the count and the page
     for (const plan of plans) expect(plan).toContain(index);
   });
+
+  it("activities logged with the same time stay newest first, for a record and for the workspace", async () => {
+    const company = await ok(run(owner, "company.create", { name: "Acme" }));
+    for (const title of ["first", "second", "third"]) {
+      await ok(run(owner, "activity.log", { kind: "note", title, companyId: company.id, occurredAt: "2999-01-10" }));
+    }
+    for (const filter of [{ companyId: company.id }, {}]) {
+      const { items } = await ports.activities.list({ ...filter, kind: "note", limit: 3, offset: 0 });
+      expect(items.map((a) => a.title)).toEqual(["third", "second", "first"]);
+    }
+    const [plan] = (await plansFor("activities", () => ports.activities.list(page))).slice(-1);
+    expect(plan).toContain("activities_ws_ix");
+    expect(plan).not.toContain("TEMP B-TREE");
+  });
 });
 
 describe("tasks", () => {

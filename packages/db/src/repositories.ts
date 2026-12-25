@@ -1757,7 +1757,8 @@ export function createPorts(db: Db, workspaceId: string): Ports {
       const orderBy =
         filter.open || filter.overdue || filter.dueWithinDays !== undefined
           ? [sql`${t.activities.dueAt} IS NULL`, asc(t.activities.dueAt)]
-          : [desc(t.activities.createdAt)];
+          : // rowid: activities logged with the same time stay newest first, whichever index is read.
+            [desc(t.activities.createdAt), sql`${t.activities}.rowid DESC`];
       const rows = db
         .select()
         .from(t.activities)
