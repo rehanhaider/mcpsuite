@@ -183,7 +183,7 @@ export function CommandPalette() {
             if (e.key === "Escape") setOpen(false);
             if (e.key === "ArrowDown") {
               e.preventDefault();
-              setActive((a) => Math.min(a + 1, items.length - 1));
+              setActive((a) => Math.max(0, Math.min(a + 1, items.length - 1)));
             }
             if (e.key === "ArrowUp") {
               e.preventDefault();
