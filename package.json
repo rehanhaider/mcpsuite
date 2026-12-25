@@ -16,7 +16,7 @@
     "mcp:http": "pnpm --filter @mcpsuite/mcp http",
     "db:setup": "pnpm --filter @mcpsuite/db run setup",
     "test": "pnpm -r --workspace-concurrency=1 test",
-    "typecheck": "pnpm -r typecheck"
+    "typecheck": "pnpm --filter @mcpsuite/core typecheck && tsc -p tsconfig.node.json && pnpm --filter @mcpsuite/web typecheck"
   },
   "devDependencies": {
     "tsx": "^4.20.0",
