@@ -1227,6 +1227,28 @@ describe("search + import/export", () => {
       expect(again).toMatchObject({ peopleCreated: 0, peopleMatched: 3, engagementsCreated: 0, engagementsSkipped: 3 });
     });
 
+    it("finds a stored name with surrounding spaces, through the name index", async () => {
+      const company = await ok(run(owner, "company.create", { name: "Padded" }));
+      const person = await ok(run(owner, "person.create", { name: "Pat" }));
+      for (const [before, after] of [["", ""], ["  ", ""], ["", "  "], [" ", " "]]) {
+        db.$client.prepare("UPDATE companies SET name = ? WHERE id = ?").run(`${before}Padded${after}`, company.id);
+        db.$client.prepare("UPDATE people SET name = ? WHERE id = ?").run(`${before}Pat${after}`, person.id);
+        expect((await ports.companies.findExact({ name: "Padded" }))?.id).toBe(company.id);
+        expect((await ports.people.findExact({ name: "Pat" }))?.id).toBe(person.id);
+      }
+      for (const name of ["Pad", "Padded!", "Padded Co", "padded"]) expect(await ports.companies.findExact({ name })).toBeNull();
+
+      const sources: string[] = [];
+      const prepare = db.$client.prepare.bind(db.$client);
+      db.$client.prepare = ((source: string) => (sources.push(source), prepare(source))) as typeof db.$client.prepare;
+      await ports.companies.findExact({ name: "Padded" });
+      await ports.people.findExact({ name: "Pat" });
+      const plans = sources.map((source) =>
+        JSON.stringify(prepare(`EXPLAIN QUERY PLAN ${source}`).all(...(source.match(/\?/g) ?? []).map(() => null))),
+      );
+      expect(plans).toEqual([expect.stringContaining("companies_name_ix"), expect.stringContaining("people_name_ix")]);
+    });
+
     it("emails ignore case; names and other fields must match exactly", async () => {
       await ok(run(owner, "import.run", { csv, sourceLabel: "batch-1" }));
       const variants = "Company,Contact,Title,Email\nAcme,Ada Lovelace,CTO,ADA@ACME.IO\nAcme,ada lovelace,CTO,ada@acme.io\nACME,Ada Lovelace,CTO,ada@acme.io\n";
