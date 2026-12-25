@@ -13,7 +13,7 @@ Type=simple
 ExecStart=@REPO@/.scripts/web.sh
 Restart=on-failure
 RestartSec=3
-# Port is fixed to 2222 in apps/web `start` (srvx --port 2222).
+# Port is fixed to 2222 in .scripts/web.sh (srvx --port 2222).
 
 [Install]
 WantedBy=default.target
