@@ -7,7 +7,7 @@
 import { useMutationState, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useMemo } from "react";
 import type { Page } from "@mcpsuite/core/domain";
-import { callOp, invalidateAfter, toastFailure } from "~/lib/api.ts";
+import { invalidateAfter, saveOp, toastFailure } from "~/lib/api.ts";
 
 type StageEntity = "engagement" | "deal";
 /** The order a list was requested in; part of the operation's input. */
@@ -59,7 +59,7 @@ export function saveMove(queryClient: QueryClient, entity: StageEntity, move: St
         // Moves of one record are sent one after another, so the last drop wins. A React Query
         // `scope` would do the same, but holds the next move back while the tab is hidden.
         await previous;
-        return callOp(name, { id, stageId: change.stageId });
+        return saveOp(name, { id, stageId: change.stageId });
       },
       onSuccess: async (record) => {
         // Responses already on their way may be older than the move.
