@@ -1,8 +1,12 @@
 /**
  * Server entry: TanStack Start's default handler plus a srvx plugin that makes
- * the built assets cheap to serve. srvx reads `plugins` from this module when
- * it serves the production build; the Vite dev server only uses `fetch`.
+ * the built assets cheap to serve and compresses pages and operation results.
+ * srvx reads `plugins` from this module when it serves the production build;
+ * the Vite dev server only uses `fetch`.
  */
+import { pipeline, Readable } from "node:stream";
+import type { ReadableStream } from "node:stream/web";
+import { constants, createBrotliCompress, createGzip } from "node:zlib";
 import handler from "@tanstack/react-start/server-entry";
 import { FastResponse, type ServerMiddleware, type ServerPlugin } from "srvx";
 
@@ -42,7 +46,37 @@ const serveAsset: ServerMiddleware = async (request, next) => {
   return new FastResponse(asset.body, { headers: asset.headers });
 };
 
+/**
+ * Compresses pages and server function results. /api/*, /mcp, /healthz and
+ * event streams serve scripts and agents, and stay as they are.
+ */
+const compressResponse: ServerMiddleware = async (request, next) => {
+  const response = await next();
+  const { headers } = response;
+  const type = headers.get("content-type") ?? "";
+  const eligible = type.startsWith("text/html") ||
+    (type.startsWith("application/json") && new URL(request.url).pathname.startsWith("/_product/serverFn/"));
+  if (!eligible || headers.has("content-encoding")) return response;
+
+  headers.append("vary", "Accept-Encoding");
+  const encoding = negotiate(request.headers.get("accept-encoding"));
+  // A page holds the user's details next to text from its URL. If another site
+  // could open it at will, its compressed size would give them away (BREACH).
+  const foreign = /^(cross|same)-site$/.test(request.headers.get("sec-fetch-site") ?? "");
+  if (!encoding || foreign || !response.body) return response;
+
+  // Flush after every chunk, so that a streamed page still arrives piece by piece.
+  const zip = encoding === "br"
+    ? createBrotliCompress({ flush: constants.BROTLI_OPERATION_FLUSH, params: { [constants.BROTLI_PARAM_QUALITY]: 4 } })
+    : createGzip({ flush: constants.Z_SYNC_FLUSH });
+  // Also cancels the app's stream when the client leaves, and passes its errors on.
+  pipeline(Readable.fromWeb(response.body as ReadableStream), zip, () => {});
+  headers.set("content-encoding", encoding);
+  headers.delete("content-length");
+  return new Response(Readable.toWeb(zip) as BodyInit, { status: response.status, statusText: response.statusText, headers });
+};
+
 /** After srvx's request log (first in the list), ahead of its static file handler. */
-const plugins: ServerPlugin[] = [(server) => void server.options.middleware.splice(1, 0, serveAsset)];
+const plugins: ServerPlugin[] = [(server) => void server.options.middleware.splice(1, 0, serveAsset, compressResponse)];
 
 export default { fetch: handler.fetch, plugins };
