@@ -1,6 +1,6 @@
 import { expect } from "vitest";
 import {
-  newId, systemContext,
+  newId, PENDING_LIST_VALUE_MAX_BYTES, systemContext,
   type ActorStamp, type OpResult, type Ports, type RequestContext,
 } from "@mcpsuite/core";
 
@@ -303,7 +303,47 @@ export const isolationCases = {
       }
     },
   },
-  "pendingAction.list": read(),
+  "pendingAction.list": {
+    ...read(),
+    check: async (ctx, name) => {
+      const { pendingActions } = ctx.ports;
+      const jsonOf = (bytes: number) => ({ csv: "x".repeat(bytes - '{"csv":""}'.length) });
+      // PostgreSQL's JSON text has one more space, so stay one byte below the limit.
+      const kept = jsonOf(PENDING_LIST_VALUE_MAX_BYTES - 1);
+      const dropped = jsonOf(PENDING_LIST_VALUE_MAX_BYTES + 1);
+      // Fewer characters than the limit, but more bytes.
+      const unicode = { csv: "é".repeat(PENDING_LIST_VALUE_MAX_BYTES - 100) };
+      const cases: Array<[input: Input, preview: Input | null, result: Input | null]> = [
+        [kept, kept, kept], [dropped, { a: 1 }, { ok: true }], [{ a: 1 }, dropped, null],
+        [{ a: 1 }, { a: 1 }, dropped], [unicode, unicode, unicode], [{ a: 1 }, null, null],
+      ];
+      const isLarge = (value: Input | null) => value === dropped || value === unicode;
+      const expected = new Map<string, (typeof cases)[number]>();
+      for (const [input, preview, result] of cases) {
+        const { id } = await pendingActions.create({ operation: "import.run", input, preview, riskCategory: "data", actor: actor(ctx.A.user.id), expiresAt: "2099-01-01T00:00:00.000Z" });
+        await pendingActions.setStatus(id, { status: "approved", reviewedByUserId: ctx.A.user.id, result });
+        expected.set(id, [input, preview, result]);
+      }
+      const rows = ok(await ctx.run(name, { status: "approved" }));
+      expect(rows).toHaveLength(cases.length);
+      for (const row of rows) {
+        const [input, preview, result] = expected.get(row.id)!;
+        const full = ok(await ctx.run("pendingAction.get", { id: row.id }));
+        expect(full).toMatchObject({ input, preview, result });
+        const { inputOmittedBytes, previewOmittedBytes, resultOmittedBytes, ...rest } = row;
+        expect(rest).toEqual({
+          ...full,
+          input: isLarge(input) ? null : input,
+          preview: isLarge(preview) ? null : preview,
+          result: isLarge(result) ? null : result,
+        });
+        for (const [value, bytes] of [[input, inputOmittedBytes], [preview, previewOmittedBytes], [result, resultOmittedBytes]] as const) {
+          if (!isLarge(value)) expect(bytes).toBeNull();
+          else expect(bytes - Buffer.byteLength(JSON.stringify(value))).toBe(ctx.adapter === "postgres" ? 1 : 0);
+        }
+      }
+    },
+  },
   "pendingAction.get": { ...primary("pending"), reads: (a) => [{ id: a.pending.id }] },
   "pendingAction.getOwnTask": primary("pending"),
   "pendingAction.reject": primary("pending"),

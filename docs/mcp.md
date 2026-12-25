@@ -172,6 +172,11 @@ A standalone MCP-only server still exists for split deployments and dev
   `mcpsuite://approvals/pending`, `mcpsuite://context/{type}/{id}`.
 - Rejected approvals carry the human's note back to the agent; pending ones
   execute with the stored input when approved.
+- `pendingAction_list` and `mcpsuite://approvals/pending` leave out a stored
+  `input`, `preview` or `result` above 4 KB, such as an import or export CSV.
+  The field is then `null` and `inputOmittedBytes`, `previewOmittedBytes` or
+  `resultOmittedBytes` gives its size in bytes; these are `null` when nothing
+  was left out. `pendingAction_get` returns the full values.
 - HTTP clients that include `io.modelcontextprotocol/tasks` in the per-call
   client capabilities receive a task handle for approval-gated tool calls.
   Poll `tasks/get` for a link to the specific action in the web Approvals page

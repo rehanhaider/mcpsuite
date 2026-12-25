@@ -168,6 +168,28 @@ describe("MCP approval tasks over HTTP", () => {
     expect(await runtime.portsFor(human.workspaceId).companies.get(target)).toBeNull();
   });
 
+  it("gives the requesting agent a full export although the list leaves it out", async () => {
+    const description = "Ünïcode notes ".repeat(300);
+    expect((await runtime.run(human, "company.create", { name: "Exported company", description })).status).toBe("ok");
+    const approver = await createKey("approver", ["read", "approvals"]);
+    const callTool = async (name: string, args: object) =>
+      JSON.parse((await send(rpc("tools/call", { name, arguments: args }), approver)).result.content[0].text);
+    const taskId = (await send(rpc("tools/call", {
+      name: "export_csv", arguments: { entityType: "company" }, _meta: optIn(),
+    }))).result.taskId as string;
+    const approved = await runtime.run(human, "pendingAction.approve", { id: taskId });
+    if (approved.status !== "ok") throw new Error("approve failed");
+    const { result: exported } = approved.data as { result: { csv: string } };
+    expect(exported.csv).toContain(description.trim());
+
+    const state = (await send(rpc("tasks/get", { taskId }))).result;
+    expect(JSON.parse(state.result.content[0].text)).toEqual(exported);
+    const [row] = await callTool("pendingAction_list", { status: "approved" });
+    expect(row).toMatchObject({ id: taskId, input: { entityType: "company" }, inputOmittedBytes: null, result: null });
+    expect(row.resultOmittedBytes).toBe(Buffer.byteLength(JSON.stringify({ data: exported })));
+    expect((await callTool("pendingAction_get", { id: taskId })).result).toEqual({ data: exported });
+  });
+
   it("marks a failed approval via pendingAction_approve as a tool error and persists the failure record", async () => {
     const target = await company();
     const requester = await runtime.identity.resolveMcpToken(key);

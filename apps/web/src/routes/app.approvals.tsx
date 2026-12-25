@@ -1,14 +1,14 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { Bot, Check, ChevronDown, ShieldCheck, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { z } from "zod";
-import { PENDING_STATUSES, type McpClient, type PendingAction, type User } from "@mcpsuite/core/domain";
+import { PENDING_STATUSES, type McpClient, type PendingAction, type PendingActionListItem, type User } from "@mcpsuite/core/domain";
 import { canCancelPendingAction } from "@mcpsuite/core/policy";
 import { invalidateAfter, opQuery, useOp } from "~/lib/api.ts";
 import { chipClass, type Tone } from "~/lib/colors.ts";
-import { formatDateTime, relativeTime } from "~/lib/format.ts";
-import { EmptyState, Modal, PageHeader, Spinner } from "~/components/ui.tsx";
+import { formatBytes, formatDateTime, relativeTime } from "~/lib/format.ts";
+import { ButtonSpinner, EmptyState, Modal, PageHeader, Spinner } from "~/components/ui.tsx";
 import { Button } from "~/components/ui/button.tsx";
 import { Textarea } from "~/components/ui/textarea.tsx";
 import { whoamiQuery } from "~/routes/__root.tsx";
@@ -37,18 +37,18 @@ function ApprovalsPage() {
   const auth = useQuery(whoamiQuery).data;
   const isAdmin = auth?.role === "owner" || auth?.role === "admin";
 
-  const actions = useQuery(opQuery<PendingAction[]>("pendingAction.list", { status: search.status }));
+  const actions = useQuery(opQuery<PendingActionListItem[]>("pendingAction.list", { status: search.status }));
   const linkedAction = useQuery({
     ...opQuery<PendingAction>("pendingAction.get", { id: search.action }),
     enabled: !!search.action,
   });
   const clients = useQuery({ ...opQuery<McpClient[]>("mcpClient.list"), enabled: isAdmin });
   const users = useQuery(opQuery<User[]>("user.list"));
-  const visibleActions = linkedAction.data
-    ? [linkedAction.data, ...(actions.data ?? []).filter((pa) => pa.id !== linkedAction.data.id)]
+  const visibleActions: PendingActionListItem[] = linkedAction.data
+    ? [{ ...linkedAction.data, inputOmittedBytes: null, previewOmittedBytes: null, resultOmittedBytes: null }, ...(actions.data ?? []).filter((pa) => pa.id !== linkedAction.data.id)]
     : (actions.data ?? []);
 
-  const requesterName = (pa: PendingAction): string => {
+  const requesterName = (pa: PendingActionListItem): string => {
     if (pa.requestedByClientId) return clients.data?.find((c) => c.id === pa.requestedByClientId)?.name ?? "MCP agent";
     if (pa.requestedByUserId) return users.data?.find((u) => u.id === pa.requestedByUserId)?.name ?? "user";
     return "system";
@@ -106,7 +106,7 @@ function PendingCard({
   reviewer,
   linked,
 }: {
-  action: PendingAction;
+  action: PendingActionListItem;
   requester: string;
   isAdmin: boolean;
   canCancel: boolean;
@@ -115,6 +115,15 @@ function PendingCard({
 }) {
   const [detailsOpen, setDetailsOpen] = useState(linked);
   const [rejectOpen, setRejectOpen] = useState(false);
+  // The list leaves out large values; fetch them when someone opens the details.
+  const full = useQuery({
+    ...opQuery<PendingAction>("pendingAction.get", { id: pa.id }),
+    enabled:
+      detailsOpen &&
+      (pa.inputOmittedBytes !== null || pa.previewOmittedBytes !== null || pa.resultOmittedBytes !== null),
+    refetchOnWindowFocus: false, // can be many megabytes
+    networkMode: "always", // fail when offline instead of waiting without a message
+  });
   const queryClient = useQueryClient();
   const approve = useOp("pendingAction.approve", { successToast: "Approved & executed" });
   const cancel = useOp("pendingAction.cancel", { successToast: "Cancelled" });
@@ -192,27 +201,39 @@ function PendingCard({
         <div className="grid gap-3 border-t border-border/60 px-4 py-3 md:grid-cols-2">
           <div>
             <p className="mb-1 text-xs font-semibold tracking-wider uppercase text-muted-foreground/70">Preview</p>
-            <pre className="max-h-48 overflow-auto rounded-lg bg-background p-2.5 font-mono text-xs text-foreground/70">
-              {JSON.stringify(pa.preview ?? {}, null, 2)}
-            </pre>
+            {pa.previewOmittedBytes !== null && !full.data?.preview ? (
+              <OmittedValue bytes={pa.previewOmittedBytes} query={full} />
+            ) : (
+              <pre className="max-h-48 overflow-auto rounded-lg bg-background p-2.5 font-mono text-xs text-foreground/70">
+                {JSON.stringify(pa.preview ?? full.data?.preview ?? {}, null, 2)}
+              </pre>
+            )}
           </div>
           <div>
             <p className="mb-1 text-xs font-semibold tracking-wider uppercase text-muted-foreground/70">Stored input</p>
-            <pre className="max-h-48 overflow-auto rounded-lg bg-background p-2.5 font-mono text-xs text-foreground/70">
-              {JSON.stringify(pa.input, null, 2)}
-            </pre>
+            {pa.inputOmittedBytes !== null && !full.data?.input ? (
+              <OmittedValue bytes={pa.inputOmittedBytes} query={full} />
+            ) : (
+              <pre className="max-h-48 overflow-auto rounded-lg bg-background p-2.5 font-mono text-xs text-foreground/70">
+                {JSON.stringify(pa.input ?? full.data?.input, null, 2)}
+              </pre>
+            )}
           </div>
           {pa.reviewNote ? (
             <p className="text-xs text-muted-foreground md:col-span-2">
               <span className="font-semibold">Review note:</span> {pa.reviewNote}
             </p>
           ) : null}
-          {pa.result ? (
+          {pa.result || pa.resultOmittedBytes !== null ? (
             <div className="md:col-span-2">
               <p className="mb-1 text-xs font-semibold tracking-wider uppercase text-muted-foreground/70">Result</p>
-              <pre className="max-h-40 overflow-auto rounded-lg bg-background p-2.5 font-mono text-xs text-foreground/70">
-                {JSON.stringify(pa.result, null, 2)}
-              </pre>
+              {pa.resultOmittedBytes !== null && !full.data?.result ? (
+                <OmittedValue bytes={pa.resultOmittedBytes} query={full} />
+              ) : (
+                <pre className="max-h-40 overflow-auto rounded-lg bg-background p-2.5 font-mono text-xs text-foreground/70">
+                  {JSON.stringify(pa.result ?? full.data?.result, null, 2)}
+                </pre>
+              )}
             </div>
           ) : null}
           <p className="text-[11px] text-muted-foreground/60 md:col-span-2">
@@ -222,6 +243,26 @@ function PendingCard({
       ) : null}
 
       <RejectModal open={rejectOpen} onClose={() => setRejectOpen(false)} id={pa.id} operation={pa.operation} />
+    </div>
+  );
+}
+
+/** Stands in for a large stored value while it loads, or when loading it failed. */
+function OmittedValue({ bytes, query }: { bytes: number; query: UseQueryResult<PendingAction> }) {
+  return (
+    <div className="flex flex-wrap items-center gap-2 rounded-lg bg-background p-2.5 text-xs text-muted-foreground">
+      {query.isFetching ? (
+        <>
+          <ButtonSpinner /> Loading {formatBytes(bytes)}…
+        </>
+      ) : (
+        <>
+          <span role="alert">Could not load this value ({formatBytes(bytes)}).</span>
+          <Button variant="outline" size="xs" onClick={() => void query.refetch()}>
+            Try again
+          </Button>
+        </>
+      )}
     </div>
   );
 }
