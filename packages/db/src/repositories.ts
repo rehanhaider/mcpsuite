@@ -317,6 +317,18 @@ function exactTerms<K extends string>(columns: { [P in K]: SQLWrapper }, fields:
   return terms;
 }
 
+/**
+ * An index range that holds every stored name `exactTerms` can match, so an
+ * import lookup reads a few rows instead of the whole table. SQLite's trim()
+ * strips spaces only, so a match either starts with the wanted name (followed
+ * by nothing or spaces, which sort before "!") or starts with a space.
+ */
+function nameRange(column: SQLWrapper, name: string | null | undefined): SQL | undefined {
+  const wanted = (name ?? "").trim();
+  if (!wanted) return undefined;
+  return sql`((${column} >= ${wanted} AND ${column} < ${`${wanted}!`}) OR (${column} >= ' ' AND ${column} < '!'))`;
+}
+
 // ---------------------------------------------------------------------------
 
 export function createPorts(db: Db, workspaceId: string): Ports {
@@ -668,7 +680,7 @@ export function createPorts(db: Db, workspaceId: string): Ports {
       const row = db
         .select()
         .from(t.companies)
-        .where(and(eq(t.companies.workspaceId, ws), ...exactTerms(t.companies, fields)))
+        .where(and(eq(t.companies.workspaceId, ws), nameRange(t.companies.name, fields.name), ...exactTerms(t.companies, fields)))
         .orderBy(asc(t.companies.createdAt), asc(t.companies.id))
         .get();
       return row ? mapCompany(row) : null;
@@ -830,6 +842,7 @@ export function createPorts(db: Db, workspaceId: string): Ports {
         .where(
           and(
             eq(t.people.workspaceId, ws),
+            nameRange(t.people.name, fields.name),
             ...exactTerms(t.people, fields),
             companyId === undefined
               ? undefined
