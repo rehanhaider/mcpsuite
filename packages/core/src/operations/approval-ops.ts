@@ -21,7 +21,7 @@ export const approvalOps = [
     name: "pendingAction.list",
     title: "List pending actions",
     description:
-      "List approval requests (default: status=pending). A large stored input or result is left out: the field is null and inputOmittedBytes/resultOmittedBytes gives its size. Fetch it with pendingAction.get.",
+      "List approval requests (default: status=pending). A large stored input, preview or result is left out: the field is null and inputOmittedBytes/previewOmittedBytes/resultOmittedBytes gives its size. Fetch it with pendingAction.get.",
     input: z.object({ status: z.enum(PENDING_STATUSES).optional().default("pending") }),
     minRole: "member",
     scope: "approvals",

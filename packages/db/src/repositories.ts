@@ -2318,6 +2318,7 @@ export function createPorts(db: Db, workspaceId: string): Ports {
         .select({
           ...getTableColumns(t.pendingActions),
           input: textOrSize(t.pendingActions.input),
+          preview: textOrSize(t.pendingActions.preview),
           result: textOrSize(t.pendingActions.result),
         })
         .from(t.pendingActions)
@@ -2325,10 +2326,16 @@ export function createPorts(db: Db, workspaceId: string): Ports {
         .orderBy(desc(t.pendingActions.requestedAt))
         .limit(200)
         .all()
-        .map(({ input, result, ...r }): PendingActionListItem => ({
-          ...mapPending({ ...r, input: "{}", result: typeof result === "number" ? null : result }),
+        .map(({ input, preview, result, ...r }): PendingActionListItem => ({
+          ...mapPending({
+            ...r,
+            input: "{}",
+            preview: typeof preview === "number" ? null : preview,
+            result: typeof result === "number" ? null : result,
+          }),
           input: typeof input === "number" ? null : json(input, {}),
           inputOmittedBytes: typeof input === "number" ? input : null,
+          previewOmittedBytes: typeof preview === "number" ? preview : null,
           resultOmittedBytes: typeof result === "number" ? result : null,
         }));
     },

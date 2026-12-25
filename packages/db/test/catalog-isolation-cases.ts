@@ -313,23 +313,31 @@ export const isolationCases = {
       const dropped = jsonOf(PENDING_LIST_VALUE_MAX_BYTES + 1);
       // Fewer characters than the limit, but more bytes.
       const unicode = { csv: "é".repeat(PENDING_LIST_VALUE_MAX_BYTES - 100) };
-      const pairs: Array<[Input, Input | null]> = [[kept, kept], [dropped, { ok: true }], [{ a: 1 }, dropped], [unicode, unicode], [{ a: 1 }, null]];
+      const cases: Array<[input: Input, preview: Input | null, result: Input | null]> = [
+        [kept, kept, kept], [dropped, { a: 1 }, { ok: true }], [{ a: 1 }, dropped, null],
+        [{ a: 1 }, { a: 1 }, dropped], [unicode, unicode, unicode], [{ a: 1 }, null, null],
+      ];
       const isLarge = (value: Input | null) => value === dropped || value === unicode;
-      const expected = new Map<string, [Input, Input | null]>();
-      for (const [input, result] of pairs) {
-        const { id } = await pendingActions.create({ operation: "import.run", input, preview: { totalRows: 1 }, riskCategory: "data", actor: actor(ctx.A.user.id), expiresAt: "2099-01-01T00:00:00.000Z" });
+      const expected = new Map<string, (typeof cases)[number]>();
+      for (const [input, preview, result] of cases) {
+        const { id } = await pendingActions.create({ operation: "import.run", input, preview, riskCategory: "data", actor: actor(ctx.A.user.id), expiresAt: "2099-01-01T00:00:00.000Z" });
         await pendingActions.setStatus(id, { status: "approved", reviewedByUserId: ctx.A.user.id, result });
-        expected.set(id, [input, result]);
+        expected.set(id, [input, preview, result]);
       }
       const rows = ok(await ctx.run(name, { status: "approved" }));
-      expect(rows).toHaveLength(pairs.length);
+      expect(rows).toHaveLength(cases.length);
       for (const row of rows) {
-        const [input, result] = expected.get(row.id)!;
+        const [input, preview, result] = expected.get(row.id)!;
         const full = ok(await ctx.run("pendingAction.get", { id: row.id }));
-        expect(full).toMatchObject({ input, result });
-        const { inputOmittedBytes, resultOmittedBytes, ...rest } = row;
-        expect(rest).toEqual({ ...full, input: isLarge(input) ? null : input, result: isLarge(result) ? null : result });
-        for (const [value, bytes] of [[input, inputOmittedBytes], [result, resultOmittedBytes]] as const) {
+        expect(full).toMatchObject({ input, preview, result });
+        const { inputOmittedBytes, previewOmittedBytes, resultOmittedBytes, ...rest } = row;
+        expect(rest).toEqual({
+          ...full,
+          input: isLarge(input) ? null : input,
+          preview: isLarge(preview) ? null : preview,
+          result: isLarge(result) ? null : result,
+        });
+        for (const [value, bytes] of [[input, inputOmittedBytes], [preview, previewOmittedBytes], [result, resultOmittedBytes]] as const) {
           if (!isLarge(value)) expect(bytes).toBeNull();
           else expect(bytes - Buffer.byteLength(JSON.stringify(value))).toBe(ctx.adapter === "postgres" ? 1 : 0);
         }

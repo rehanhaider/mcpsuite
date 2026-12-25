@@ -2797,13 +2797,24 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
           .limit(200)
           .as("recent");
         const rows = await x
-          .select({ ...recent._.selectedFields, input: objectOrSize(recent.input), result: objectOrSize(recent.result) })
+          .select({
+            ...recent._.selectedFields,
+            input: objectOrSize(recent.input),
+            preview: objectOrSize(recent.preview),
+            result: objectOrSize(recent.result),
+          })
           .from(recent)
           .orderBy(desc(recent.requestedAt));
-        return rows.map(({ input, result, ...r }): PendingActionListItem => ({
-          ...mapPending({ ...r, input: {}, result: typeof result === "number" ? null : result }),
+        return rows.map(({ input, preview, result, ...r }): PendingActionListItem => ({
+          ...mapPending({
+            ...r,
+            input: {},
+            preview: typeof preview === "number" ? null : preview,
+            result: typeof result === "number" ? null : result,
+          }),
           input: typeof input === "number" ? null : (input ?? {}),
           inputOmittedBytes: typeof input === "number" ? input : null,
+          previewOmittedBytes: typeof preview === "number" ? preview : null,
           resultOmittedBytes: typeof result === "number" ? result : null,
         }));
       });

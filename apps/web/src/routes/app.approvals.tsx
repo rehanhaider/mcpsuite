@@ -45,7 +45,7 @@ function ApprovalsPage() {
   const clients = useQuery({ ...opQuery<McpClient[]>("mcpClient.list"), enabled: isAdmin });
   const users = useQuery(opQuery<User[]>("user.list"));
   const visibleActions: PendingActionListItem[] = linkedAction.data
-    ? [{ ...linkedAction.data, inputOmittedBytes: null, resultOmittedBytes: null }, ...(actions.data ?? []).filter((pa) => pa.id !== linkedAction.data.id)]
+    ? [{ ...linkedAction.data, inputOmittedBytes: null, previewOmittedBytes: null, resultOmittedBytes: null }, ...(actions.data ?? []).filter((pa) => pa.id !== linkedAction.data.id)]
     : (actions.data ?? []);
 
   const requesterName = (pa: PendingActionListItem): string => {
@@ -118,7 +118,9 @@ function PendingCard({
   // The list leaves out large values; fetch them when someone opens the details.
   const full = useQuery({
     ...opQuery<PendingAction>("pendingAction.get", { id: pa.id }),
-    enabled: detailsOpen && (pa.inputOmittedBytes !== null || pa.resultOmittedBytes !== null),
+    enabled:
+      detailsOpen &&
+      (pa.inputOmittedBytes !== null || pa.previewOmittedBytes !== null || pa.resultOmittedBytes !== null),
     refetchOnWindowFocus: false, // can be many megabytes
     networkMode: "always", // fail when offline instead of waiting without a message
   });
@@ -199,9 +201,13 @@ function PendingCard({
         <div className="grid gap-3 border-t border-border/60 px-4 py-3 md:grid-cols-2">
           <div>
             <p className="mb-1 text-xs font-semibold tracking-wider uppercase text-muted-foreground/70">Preview</p>
-            <pre className="max-h-48 overflow-auto rounded-lg bg-background p-2.5 font-mono text-xs text-foreground/70">
-              {JSON.stringify(pa.preview ?? {}, null, 2)}
-            </pre>
+            {pa.previewOmittedBytes !== null && !full.data?.preview ? (
+              <OmittedValue bytes={pa.previewOmittedBytes} query={full} />
+            ) : (
+              <pre className="max-h-48 overflow-auto rounded-lg bg-background p-2.5 font-mono text-xs text-foreground/70">
+                {JSON.stringify(pa.preview ?? full.data?.preview ?? {}, null, 2)}
+              </pre>
+            )}
           </div>
           <div>
             <p className="mb-1 text-xs font-semibold tracking-wider uppercase text-muted-foreground/70">Stored input</p>

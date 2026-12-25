@@ -865,11 +865,11 @@ export interface PendingAction {
   expiresAt: string;
 }
 
-/** Largest stored `input` or `result`, in bytes of JSON text, that a pending action list includes. */
+/** Largest stored `input`, `preview` or `result`, in bytes of JSON text, that a pending action list includes. */
 export const PENDING_LIST_VALUE_MAX_BYTES = 4096;
 
 /**
- * A row of pendingAction.list. A stored value can be a whole CSV, so one above
+ * A row of pendingAction.list. A stored value can hold a whole CSV or its rows, so one above
  * PENDING_LIST_VALUE_MAX_BYTES is left out: the field is null and its
  * `…OmittedBytes` holds the size. pendingAction.get returns it in full.
  */
@@ -877,6 +877,8 @@ export interface PendingActionListItem extends Omit<PendingAction, "input"> {
   input: Record<string, unknown> | null;
   /** Size of the omitted `input`; null when `input` is complete. */
   inputOmittedBytes: number | null;
+  /** Size of the omitted `preview`; null when `preview` is complete (or there is none). */
+  previewOmittedBytes: number | null;
   /** Size of the omitted `result`; null when `result` is complete (or there is none). */
   resultOmittedBytes: number | null;
 }
