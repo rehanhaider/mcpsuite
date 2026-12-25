@@ -20,7 +20,9 @@
  * Without PG_TESTS=1 and DATABASE_URL the whole file self-skips.
  */
 import { createHash } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { connect, createServer, type AddressInfo } from "node:net";
+import { sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { OpError, type ActorStamp, type User } from "@mcpsuite/core";
 import {
   connectPg,
@@ -737,6 +739,91 @@ describe.runIf(enabled)("postgres OpenAuth identity model (crm_app under forced 
     expect(await ownerCount(wsA)).toBe(1);
     await portsA.users.deletePermanently(pendingId);
   });
+
+  // ── 10. A lost connection fails its own request, never the process ────────
+
+  it("survives the server ending idle, mid-query and in-transaction connections", async () => {
+    // An unhandled "error" event would end the web process; here it fails the run.
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const url = new URL(process.env.DATABASE_URL!);
+    url.pathname = `/${AUTH_DB}`;
+    url.searchParams.set("application_name", "mcpsuite-drop-test");
+    const lossy = await connectPg({ databaseUrl: url.toString(), max: 1 });
+    const drop = async (): Promise<void> => {
+      const ended = await root.pool.query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'mcpsuite-drop-test'",
+      );
+      expect(ended.rowCount).toBe(1);
+      await new Promise((r) => setTimeout(r, 200)); // let the client see the closed socket
+    };
+    const answers = async (): Promise<void> => {
+      expect((await lossy.pool.query("SELECT 1 AS n")).rows).toEqual([{ n: 1 }]);
+    };
+    try {
+      await answers();
+      await drop(); // idle in the pool
+      await answers();
+
+      const running = expect(lossy.pool.query("SELECT pg_sleep(30)")).rejects.toThrow(/terminat/i);
+      await new Promise((r) => setTimeout(r, 200));
+      await drop();
+      await running;
+      await answers();
+
+      await expect(
+        lossy.db.transaction(async (tx) => {
+          await tx.execute(sql`SELECT 1`);
+          await drop(); // checked out, between two statements
+          await tx.execute(sql`SELECT 1`);
+        }),
+      ).rejects.toThrow();
+      await answers();
+
+      // One line each for the idle and the transaction connection; the query
+      // in progress handed its error to its caller.
+      expect(log.mock.calls.map(([line]) => line)).toEqual(
+        Array(2).fill(expect.stringMatching(/^\[mcpsuite\] PostgreSQL connection lost: /)),
+      );
+    } finally {
+      log.mockRestore();
+      await lossy.close();
+    }
+  });
+
+  it("gets a connection back that is lost while its transaction begins", async () => {
+    // Drizzle releases the client only once BEGIN has succeeded, so with one
+    // connection in the pool a loss before that would block everything after it.
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const target = new URL(process.env.DATABASE_URL!);
+    let cutAtBegin = true;
+    const proxy = createServer((client) => {
+      const server = connect(Number(target.port || 5432), target.hostname);
+      for (const socket of [client, server]) socket.on("error", () => {});
+      client.on("close", () => server.destroy());
+      server.on("close", () => client.destroy());
+      client.on("data", (data) => (cutAtBegin && data.includes("begin") ? client.destroy() : server.write(data)));
+      server.pipe(client);
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+    const url = new URL(target);
+    url.hostname = "127.0.0.1";
+    url.port = String((proxy.address() as AddressInfo).port);
+    url.pathname = `/${AUTH_DB}`;
+    const lossy = await connectPg({ databaseUrl: url.toString(), max: 1 });
+    try {
+      const one = () =>
+        lossy.db.transaction(async (tx) => ((await tx.execute(sql`SELECT 1 AS n`)) as unknown as { rows: unknown[] }).rows);
+      await expect(one()).rejects.toThrow();
+      await expect(one()).rejects.toThrow();
+      cutAtBegin = false;
+      expect(await one()).toEqual([{ n: 1 }]);
+      expect(log).toHaveBeenCalledTimes(2);
+    } finally {
+      log.mockRestore();
+      await lossy.close();
+      await new Promise((resolve) => proxy.close(resolve));
+    }
+  }, 10_000);
 });
 
 // Registered only when disabled, so the PostgreSQL CI job reports 0 skipped.
