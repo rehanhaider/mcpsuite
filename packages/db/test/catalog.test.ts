@@ -237,11 +237,13 @@ describe("audit before/after values (#44)", () => {
   });
 });
 
-/** The query plans of every SELECT on `table` that `fn` runs. */
+/** The query plans of every SELECT on, and UPDATE of, `table` that `fn` runs. */
 async function plansFor(table: string, fn: () => Promise<unknown>): Promise<string[]> {
   const spy = vi.spyOn(db.$client, "prepare");
   await fn();
-  const queries = [...new Set(spy.mock.calls.map(([source]) => source))].filter((source) => source.includes(`from "${table}"`));
+  const queries = [...new Set(spy.mock.calls.map(([source]) => source))].filter((source) =>
+    [`from "${table}"`, `update "${table}"`].some((part) => source.includes(part)),
+  );
   spy.mockRestore();
   return queries.map((source) =>
     (db.$client.prepare(`EXPLAIN QUERY PLAN ${source}`).all(...(source.match(/\?/g) ?? []).map(() => null)) as Array<{ detail: string }>)
@@ -864,6 +866,38 @@ describe("offerings", () => {
     expect(bad.status).toBe("error");
     expect((bad as any).error.code).toBe("not_found");
     expect((await ok(run(owner, "engagement.list", {}))).total).toBe(beforeBad);
+  });
+});
+
+describe("writes for one record", () => {
+  const lead = (companyId: string | null, personId: string | null) => () =>
+    ports.engagements.findExact({ companyId, personId, fields: { source: "csv" } });
+
+  it.each([
+    ["company", "activities", "activities_company_ix", () => ports.companies.hardDelete("x")],
+    ["company", "engagements", "engagements_company_ix", () => ports.companies.hardDelete("x")],
+    ["company", "deals", "deals_company_ix", () => ports.companies.hardDelete("x")],
+    ["person", "activities", "activities_person_ix", () => ports.people.hardDelete("x")],
+    ["person", "engagements", "engagements_person_ix", () => ports.people.hardDelete("x")],
+    ["lead", "activities", "activities_engagement_ix", () => ports.engagements.hardDelete("x")],
+    ["deal", "activities", "activities_deal_ix", () => ports.deals.hardDelete("x")],
+    ["import row with a company and person", "engagements", "engagements_person_ix", lead("x", "y")],
+    ["import row with only a company", "engagements", "engagements_company_ix", lead("x", null)],
+    ["import row with only a person", "engagements", "engagements_person_ix", lead(null, "y")],
+  ])("%s: finds its %s through %s, not the whole workspace", async (_record, table, index, write) => {
+    const plans = await plansFor(table, write);
+    expect(plans).toHaveLength(1);
+    expect(plans[0]).toContain(index);
+  });
+
+  it("a link without an index of its own is found in the workspace, not in the whole table", async () => {
+    const plans = [
+      ...(await plansFor("deals", () => ports.people.hardDelete("x"))),
+      ...(await plansFor("deals", () => ports.engagements.hardDelete("x"))),
+      ...(await plansFor("engagements", () => ports.deals.hardDelete("x"))),
+    ];
+    expect(plans).toHaveLength(3);
+    for (const plan of plans) expect(plan).toContain("workspace_id=?");
   });
 });
 

@@ -741,9 +741,9 @@ export function createPorts(db: Db, workspaceId: string): Ports {
       db.delete(t.customFieldValues)
         .where(and(eq(t.customFieldValues.workspaceId, ws), eq(t.customFieldValues.entityType, "company"), eq(t.customFieldValues.entityId, id)))
         .run();
-      db.update(t.engagements).set({ companyId: null }).where(and(eq(t.engagements.workspaceId, ws), eq(t.engagements.companyId, id))).run();
-      db.update(t.deals).set({ companyId: null }).where(and(eq(t.deals.workspaceId, ws), eq(t.deals.companyId, id))).run();
-      db.update(t.activities).set({ companyId: null }).where(and(eq(t.activities.workspaceId, ws), eq(t.activities.companyId, id))).run();
+      db.update(t.engagements).set({ companyId: null }).where(and(inWorkspaceByRecord(t.engagements.workspaceId), eq(t.engagements.companyId, id))).run();
+      db.update(t.deals).set({ companyId: null }).where(and(inWorkspaceByRecord(t.deals.workspaceId), eq(t.deals.companyId, id))).run();
+      db.update(t.activities).set({ companyId: null }).where(and(inWorkspaceByRecord(t.activities.workspaceId), eq(t.activities.companyId, id))).run();
       db.delete(t.listMembers)
         .where(and(eq(t.listMembers.workspaceId, ws), eq(t.listMembers.entityType, "company"), eq(t.listMembers.entityId, id)))
         .run();
@@ -907,9 +907,9 @@ export function createPorts(db: Db, workspaceId: string): Ports {
         .where(and(eq(t.customFieldValues.workspaceId, ws), eq(t.customFieldValues.entityType, "person"), eq(t.customFieldValues.entityId, id)))
         .run();
       db.delete(t.dealStakeholders).where(and(eq(t.dealStakeholders.workspaceId, ws), eq(t.dealStakeholders.personId, id))).run();
-      db.update(t.engagements).set({ personId: null }).where(and(eq(t.engagements.workspaceId, ws), eq(t.engagements.personId, id))).run();
+      db.update(t.engagements).set({ personId: null }).where(and(inWorkspaceByRecord(t.engagements.workspaceId), eq(t.engagements.personId, id))).run();
       db.update(t.deals).set({ primaryPersonId: null }).where(and(eq(t.deals.workspaceId, ws), eq(t.deals.primaryPersonId, id))).run();
-      db.update(t.activities).set({ personId: null }).where(and(eq(t.activities.workspaceId, ws), eq(t.activities.personId, id))).run();
+      db.update(t.activities).set({ personId: null }).where(and(inWorkspaceByRecord(t.activities.workspaceId), eq(t.activities.personId, id))).run();
       db.delete(t.listMembers)
         .where(and(eq(t.listMembers.workspaceId, ws), eq(t.listMembers.entityType, "person"), eq(t.listMembers.entityId, id)))
         .run();
@@ -1230,7 +1230,7 @@ export function createPorts(db: Db, workspaceId: string): Ports {
         .from(t.engagements)
         .where(
           and(
-            eq(t.engagements.workspaceId, ws),
+            companyId || personId ? inWorkspaceByRecord(t.engagements.workspaceId) : eq(t.engagements.workspaceId, ws),
             companyId ? eq(t.engagements.companyId, companyId) : isNull(t.engagements.companyId),
             personId ? eq(t.engagements.personId, personId) : isNull(t.engagements.personId),
             ...exactTerms(t.engagements, fields),
@@ -1293,7 +1293,7 @@ export function createPorts(db: Db, workspaceId: string): Ports {
       db.delete(t.listMembers)
         .where(and(eq(t.listMembers.workspaceId, ws), eq(t.listMembers.entityType, "engagement"), eq(t.listMembers.entityId, id)))
         .run();
-      db.update(t.activities).set({ engagementId: null }).where(and(eq(t.activities.workspaceId, ws), eq(t.activities.engagementId, id))).run();
+      db.update(t.activities).set({ engagementId: null }).where(and(inWorkspaceByRecord(t.activities.workspaceId), eq(t.activities.engagementId, id))).run();
       db.update(t.deals).set({ engagementId: null }).where(and(eq(t.deals.workspaceId, ws), eq(t.deals.engagementId, id))).run();
       db.delete(t.engagements).where(and(eq(t.engagements.workspaceId, ws), eq(t.engagements.id, id))).run();
     },
@@ -1443,7 +1443,7 @@ export function createPorts(db: Db, workspaceId: string): Ports {
       db.delete(t.listMembers)
         .where(and(eq(t.listMembers.workspaceId, ws), eq(t.listMembers.entityType, "deal"), eq(t.listMembers.entityId, id)))
         .run();
-      db.update(t.activities).set({ dealId: null }).where(and(eq(t.activities.workspaceId, ws), eq(t.activities.dealId, id))).run();
+      db.update(t.activities).set({ dealId: null }).where(and(inWorkspaceByRecord(t.activities.workspaceId), eq(t.activities.dealId, id))).run();
       db.update(t.engagements).set({ dealId: null }).where(and(eq(t.engagements.workspaceId, ws), eq(t.engagements.dealId, id))).run();
       db.delete(t.deals).where(and(eq(t.deals.workspaceId, ws), eq(t.deals.id, id))).run();
     },
