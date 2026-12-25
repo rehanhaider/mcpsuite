@@ -1,4 +1,4 @@
-import { QueryClient, QueryObserver, onlineManager } from "@tanstack/react-query";
+import { QueryClient, QueryObserver, focusManager, onlineManager } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { dealStageChange } from "@mcpsuite/core/domain";
@@ -68,6 +68,7 @@ afterEach(() => {
   client.unmount();
   client.clear();
   onlineManager.setOnline(true);
+  focusManager.setFocused(undefined);
   vi.mocked(toast.error).mockClear();
 });
 
@@ -159,6 +160,16 @@ describe("several moves", () => {
     expect(saves()).toHaveLength(1);
     await saves()[0]!.ok({ id: "a", stageId: "lost" });
     expect(shown().a).toBe("won");
+    expect(saves().map((c) => c.input.stageId)).toEqual(["lost", "won"]);
+    await saves()[1]!.ok({ id: "a", stageId: "won" });
+    expect(shown().a).toBe("won");
+  });
+
+  it("of one card are all sent while the tab is hidden", async () => {
+    await move("a", "lost");
+    await move("a", "won");
+    focusManager.setFocused(false);
+    await saves()[0]!.ok({ id: "a", stageId: "lost" });
     expect(saves().map((c) => c.input.stageId)).toEqual(["lost", "won"]);
     await saves()[1]!.ok({ id: "a", stageId: "won" });
     expect(shown().a).toBe("won");

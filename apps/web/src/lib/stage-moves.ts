@@ -43,17 +43,24 @@ export const pendingMoves = (entity: StageEntity) => ({
   select: (mutation: { state: { variables: unknown } }) => mutation.state.variables as StageMove,
 });
 
+/** The newest save of each record that is still running or waiting for an older one. */
+const lastSave = new Map<string, Promise<unknown>>();
+
 export function saveMove(queryClient: QueryClient, entity: StageEntity, move: StageMove): void {
   const name = `${entity}.updateStage`;
-  queryClient
+  const previous = lastSave.get(move.id);
+  const save = queryClient
     .getMutationCache()
     .build<object, Error, StageMove, unknown>(queryClient, {
       mutationKey: movesKey(entity),
-      // Moves of one record are sent one after another, so the last drop wins.
-      scope: { id: `stageMove:${move.id}` },
       // Offline, fail at once and put the card back rather than wait unsaved.
       networkMode: "always",
-      mutationFn: ({ id, change }) => callOp(name, { id, stageId: change.stageId }),
+      mutationFn: async ({ id, change }) => {
+        // Moves of one record are sent one after another, so the last drop wins. A React Query
+        // `scope` would do the same, but holds the next move back while the tab is hidden.
+        await previous;
+        return callOp(name, { id, stageId: change.stageId });
+      },
       onSuccess: async (record) => {
         // Responses already on their way may be older than the move.
         await queryClient.cancelQueries({
@@ -75,7 +82,11 @@ export function saveMove(queryClient: QueryClient, entity: StageEntity, move: St
       },
     })
     .execute(move)
-    .catch(() => {}); // Reported by onError.
+    .catch(() => {}) // Reported by onError.
+    .finally(() => {
+      if (lastSave.get(move.id) === save) lastSave.delete(move.id);
+    });
+  lastSave.set(move.id, save);
 }
 
 /** The list as it looks with the moves still being saved, and the function that moves a record. */
