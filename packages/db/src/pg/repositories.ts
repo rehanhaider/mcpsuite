@@ -2149,6 +2149,25 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
 
   // --- activities ------------------------------------------------------------
 
+  /**
+   * due_at is text: a date or a datetime. A datetime sorts after its own date,
+   * so comparing the whole value with a date compares the days, and the due
+   * date index can answer it.
+   */
+  const dueConditions = (filter: { overdue?: boolean; dueWithinDays?: number }): SQL[] => {
+    const conds: SQL[] = [];
+    const today = todayIso();
+    if (filter.overdue) conds.push(sql`${t.activities.dueAt} < ${today}`);
+    if (filter.dueWithinDays !== undefined) {
+      const day = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+      // The next day only bounds the index read; substr decides, because due_at may name a day like 2026-12-32.
+      conds.push(
+        sql`${t.activities.dueAt} >= ${today} AND ${t.activities.dueAt} < ${day(filter.dueWithinDays + 1)} AND substr(${t.activities.dueAt}, 1, 10) <= ${day(filter.dueWithinDays)}`,
+      );
+    }
+    return conds;
+  };
+
   const activitiesPort: AsyncPort<Ports["activities"]> = {
     async list(filter: ActivityFilter): Promise<Page<Activity>> {
       return run(async (x) => {
@@ -2165,22 +2184,16 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
           conds.push(eq(t.activities.kind, "task") as unknown as SQL);
           conds.push(isNull(t.activities.completedAt) as unknown as SQL);
         }
-        const today = todayIso();
-        if (filter.overdue) {
-          conds.push(sql`${t.activities.dueAt} IS NOT NULL AND substr(${t.activities.dueAt}, 1, 10) < ${today}`);
-        }
-        if (filter.dueWithinDays !== undefined) {
-          const until = new Date(Date.now() + filter.dueWithinDays * 86_400_000).toISOString().slice(0, 10);
-          conds.push(
-            sql`${t.activities.dueAt} IS NOT NULL AND substr(${t.activities.dueAt}, 1, 10) >= ${today} AND substr(${t.activities.dueAt}, 1, 10) <= ${until}`,
-          );
-        }
+        const due = dueConditions(filter);
+        conds.push(...due);
         const where = and(...conds);
         const [totalRow] = await x.select({ n: count() }).from(t.activities).where(where);
         const orderBy =
-          filter.open || filter.overdue || filter.dueWithinDays !== undefined
-            ? [sql`${t.activities.dueAt} IS NULL`, asc(t.activities.dueAt)]
-            : [desc(t.activities.createdAt)];
+          due.length > 0
+            ? [asc(t.activities.dueAt)]
+            : filter.open
+              ? [sql`${t.activities.dueAt} IS NULL`, asc(t.activities.dueAt)]
+              : [desc(t.activities.createdAt)];
         const rows = await x
           .select()
           .from(t.activities)
@@ -2189,6 +2202,17 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
           .limit(filter.limit)
           .offset(filter.offset);
         return { items: rows.map(mapActivity), total: totalRow?.n ?? 0 };
+      });
+    },
+    async dueTasks({ limit, ...due }) {
+      return run(async (x) => {
+        const rows = await x
+          .select()
+          .from(t.activities)
+          .where(and(eq(t.activities.workspaceId, ws), eq(t.activities.kind, "task"), isNull(t.activities.completedAt), ...dueConditions(due)))
+          .orderBy(asc(t.activities.dueAt))
+          .limit(limit);
+        return rows.map(mapActivity);
       });
     },
     async get(id) {

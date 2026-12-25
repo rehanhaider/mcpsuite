@@ -723,6 +723,17 @@ describe.runIf(enabled)("postgres workspace isolation (crm_app under forced RLS)
     const openAfter = await portsA.activities.list({ open: true, limit: 100, offset: 0 });
     expect(openAfter.items.some((x) => x.id === A.taskId)).toBe(false);
     await portsA.activities.update(A.taskId, { completedAt: null });
+
+    const day = (days: number, time = "") => new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10) + time;
+    const inside = [day(0), day(0, "T23:59:59+05:30"), day(7), day(7, "T23:59:59.999Z")];
+    const outside = [day(-1, "T23:59:59.999Z"), day(8), day(8, "T00:00:00Z"), null];
+    const created = [];
+    for (const dueAt of [...outside, ...inside]) created.push(await portsA.activities.create({ kind: "task", title: "Due", dueAt }, actor(A.userId)));
+    const due = await portsA.activities.dueTasks({ dueWithinDays: 7, limit: 100 });
+    expect(due.map((x) => x.dueAt)).toEqual(inside);
+    expect(await portsA.activities.list({ dueWithinDays: 7, open: true, limit: 100, offset: 0 })).toEqual({ items: due, total: inside.length });
+    expect((await portsA.activities.dueTasks({ overdue: true, limit: 100 })).map((x) => x.dueAt)).toEqual(["2020-01-01", outside[0]]);
+    for (const task of created) await portsA.activities.hardDelete(task.id);
   });
 
   it("tags: usage counts, entity filters, idempotent apply", async () => {
