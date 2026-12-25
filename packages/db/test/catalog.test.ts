@@ -546,6 +546,41 @@ describe("tasks", () => {
     const homeAfter = await ok(run(owner, "stats.home"));
     expect(homeAfter.overdueTasks.some((t: any) => t.id === task.id)).toBe(false);
   });
+
+  it("home reads tasks through the due date index, in order and without a count", async () => {
+    const plans = await plansFor("activities", () => run(owner, "stats.home"));
+    expect(plans).toHaveLength(2); // overdue, and today with the next seven days
+    for (const plan of plans) {
+      expect(plan).toMatch(/activities_due_ix \(workspace_id=\? AND due_at[<>]/);
+      expect(plan).not.toContain("TEMP B-TREE");
+    }
+  });
+
+  it("sorts due dates and datetimes into overdue, today and upcoming by their written day", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-24T12:00:00Z") });
+    try {
+      const overdue = ["2026-12-23", "2026-12-23T23:59:59.999Z", "2026-12-23T23:30:00-08:00"];
+      const today = ["2026-12-24", "2026-12-24T00:00:00+05:30", "2026-12-24T23:59:59.999Z"];
+      const upcoming = ["2026-12-25", "2026-12-25T00:00:00Z", "2026-12-31", "2026-12-31T23:59:59.999Z"];
+      const outside = ["2026-12-32", "2027-01-01", "2027-01-01T00:00:00Z", null];
+      for (const dueAt of [...outside, ...upcoming, ...today, ...overdue].reverse()) {
+        await ok(run(owner, "task.create", { title: "Task", dueAt }));
+      }
+      const dues = (tasks: any[]) => tasks.map((task) => task.dueAt);
+
+      const home = await ok(run(owner, "stats.home"));
+      expect(dues(home.overdueTasks).sort()).toEqual([...overdue].sort());
+      expect(dues(home.todayTasks)).toEqual(today);
+      expect(dues(home.upcomingTasks)).toEqual(upcoming);
+
+      const week = await ok(run(owner, "activity.list", { dueWithinDays: 7, limit: 2 }));
+      expect(week.total).toBe(today.length + upcoming.length);
+      expect(dues(week.items)).toEqual(today.slice(0, 2));
+      expect((await ok(run(owner, "activity.list", { overdue: true, limit: 1 }))).total).toBe(overdue.length);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("tags + custom fields + saved views", () => {

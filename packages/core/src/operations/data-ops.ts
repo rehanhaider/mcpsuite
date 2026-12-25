@@ -238,9 +238,9 @@ export function buildDataOps(csvServices: CsvServices) {
       scope: "read",
       handler: async ({ ports }): Promise<HomeStats> => {
         const today = todayIso();
-        const overdue = await ports.activities.list({ kind: "task", open: true, overdue: true, limit: 15, offset: 0 });
-        const todayTasks = await ports.activities.list({ kind: "task", open: true, dueWithinDays: 0, limit: 15, offset: 0 });
-        const upcoming = await ports.activities.list({ kind: "task", open: true, dueWithinDays: 7, limit: 15, offset: 0 });
+        const overdue = await ports.activities.dueTasks({ overdue: true, limit: 15 });
+        // Earliest first, so the tasks due today lead this list.
+        const thisWeek = await ports.activities.dueTasks({ dueWithinDays: 7, limit: 15 });
         const staleEng = await ports.engagements.list({
           stale: true,
           includeArchived: false,
@@ -261,14 +261,11 @@ export function buildDataOps(csvServices: CsvServices) {
         const agentEvents = await ports.audit.recent({ actorType: "agent", limit: 10 });
         const counts = await ports.maintenance.counts();
 
-        // Filter "today" out of upcoming to avoid duplication.
-        const upcomingItems = upcoming.items.filter((t) => (t.dueAt ?? "").slice(0, 10) > today);
-
         return {
           counts,
-          overdueTasks: overdue.items,
-          todayTasks: todayTasks.items.filter((t) => (t.dueAt ?? "").slice(0, 10) === today),
-          upcomingTasks: upcomingItems,
+          overdueTasks: overdue,
+          todayTasks: thisWeek.filter((t) => (t.dueAt ?? "").slice(0, 10) === today),
+          upcomingTasks: thisWeek.filter((t) => (t.dueAt ?? "").slice(0, 10) > today),
           staleEngagements: { count: staleEng.total, sample: staleEng.items },
           staleDeals: { count: staleDeals.total, sample: staleDeals.items },
           pendingApprovals: await ports.pendingActions.countPending(),

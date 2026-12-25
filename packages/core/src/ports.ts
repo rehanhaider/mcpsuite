@@ -243,6 +243,8 @@ export interface OfferingPort {
 
 export interface ActivityPort {
   list(filter: ActivityFilter): Promise<Page<Activity>>;
+  /** Open tasks by due date, earliest first, without counting the rest. */
+  dueTasks(filter: { overdue: true; limit: number } | { dueWithinDays: number; limit: number }): Promise<Activity[]>;
   get(id: string): Promise<Activity | null>;
   create(
     input: Partial<Activity> & { kind: Activity["kind"] },

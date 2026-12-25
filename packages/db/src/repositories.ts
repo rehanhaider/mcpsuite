@@ -1748,6 +1748,25 @@ export function createPorts(db: Db, workspaceId: string): Ports {
 
   // --- activities ------------------------------------------------------------
 
+  /**
+   * due_at is text: a date or a datetime. A datetime sorts after its own date,
+   * so comparing the whole value with a date compares the days, and the due
+   * date index can answer it.
+   */
+  const dueConditions = (filter: { overdue?: boolean; dueWithinDays?: number }): SQL[] => {
+    const conds: SQL[] = [];
+    const today = todayIso();
+    if (filter.overdue) conds.push(sql`${t.activities.dueAt} < ${today}`);
+    if (filter.dueWithinDays !== undefined) {
+      const day = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+      // The next day only bounds the index read; substr decides, because due_at may name a day like 2026-12-32.
+      conds.push(
+        sql`${t.activities.dueAt} >= ${today} AND ${t.activities.dueAt} < ${day(filter.dueWithinDays + 1)} AND substr(${t.activities.dueAt}, 1, 10) <= ${day(filter.dueWithinDays)}`,
+      );
+    }
+    return conds;
+  };
+
   const activitiesPort: Ports["activities"] = {
     async list(filter: ActivityFilter) {
       const conds: SQL[] = [
@@ -1755,8 +1774,11 @@ export function createPorts(db: Db, workspaceId: string): Ports {
           ? inWorkspaceByRecord(t.activities.workspaceId)
           : (eq(t.activities.workspaceId, ws) as unknown as SQL),
       ];
+      const due = dueConditions(filter);
+      // The unary + keeps SQLite on the due date index: by kind it reads every task ever created.
+      const kind = due.length > 0 ? sql`+${t.activities.kind}` : sql`${t.activities.kind}`;
       const kinds = filter.kinds ?? (filter.kind ? [filter.kind] : null);
-      if (kinds?.length) conds.push(inArray(t.activities.kind, kinds) as unknown as SQL);
+      if (kinds?.length) conds.push(inArray(kind, kinds) as unknown as SQL);
       if (filter.companyId) conds.push(eq(t.activities.companyId, filter.companyId) as unknown as SQL);
       if (filter.personId) conds.push(eq(t.activities.personId, filter.personId) as unknown as SQL);
       if (filter.engagementId) conds.push(eq(t.activities.engagementId, filter.engagementId) as unknown as SQL);
@@ -1764,26 +1786,19 @@ export function createPorts(db: Db, workspaceId: string): Ports {
       if (filter.actorType) conds.push(eq(t.activities.actorType, filter.actorType) as unknown as SQL);
       if (filter.assigneeUserId) conds.push(eq(t.activities.assigneeUserId, filter.assigneeUserId) as unknown as SQL);
       if (filter.open) {
-        conds.push(eq(t.activities.kind, "task") as unknown as SQL);
+        conds.push(eq(kind, "task") as unknown as SQL);
         conds.push(isNull(t.activities.completedAt) as unknown as SQL);
       }
-      const today = todayIso();
-      if (filter.overdue) {
-        conds.push(sql`${t.activities.dueAt} IS NOT NULL AND substr(${t.activities.dueAt}, 1, 10) < ${today}`);
-      }
-      if (filter.dueWithinDays !== undefined) {
-        const until = new Date(Date.now() + filter.dueWithinDays * 86_400_000).toISOString().slice(0, 10);
-        conds.push(
-          sql`${t.activities.dueAt} IS NOT NULL AND substr(${t.activities.dueAt}, 1, 10) >= ${today} AND substr(${t.activities.dueAt}, 1, 10) <= ${until}`,
-        );
-      }
+      conds.push(...due);
       const where = and(...conds);
       const total = db.select({ n: count() }).from(t.activities).where(where).get()?.n ?? 0;
       const orderBy =
-        filter.open || filter.overdue || filter.dueWithinDays !== undefined
-          ? [sql`${t.activities.dueAt} IS NULL`, asc(t.activities.dueAt)]
-          : // rowid: activities logged with the same time stay newest first, whichever index is read.
-            [desc(t.activities.createdAt), sql`${t.activities}.rowid DESC`];
+        due.length > 0
+          ? [asc(t.activities.dueAt), sql`${t.activities}.rowid`]
+          : filter.open
+            ? [sql`${t.activities.dueAt} IS NULL`, asc(t.activities.dueAt)]
+            : // rowid: activities logged with the same time stay newest first, whichever index is read.
+              [desc(t.activities.createdAt), sql`${t.activities}.rowid DESC`];
       const rows = db
         .select()
         .from(t.activities)
@@ -1793,6 +1808,16 @@ export function createPorts(db: Db, workspaceId: string): Ports {
         .offset(filter.offset)
         .all();
       return { items: rows.map(mapActivity), total };
+    },
+    async dueTasks({ limit, ...due }) {
+      return db
+        .select()
+        .from(t.activities)
+        .where(and(eq(t.activities.workspaceId, ws), sql`+${t.activities.kind} = 'task'`, isNull(t.activities.completedAt), ...dueConditions(due)))
+        .orderBy(asc(t.activities.dueAt), sql`${t.activities}.rowid`)
+        .limit(limit)
+        .all()
+        .map(mapActivity);
     },
     async get(id) {
       const row = db
