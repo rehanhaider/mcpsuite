@@ -357,7 +357,8 @@ export function createPorts(db: Db, workspaceId: string): Ports {
    * The workspace filter for a query that is also narrowed to one record or to
    * a set of ids. The unary + keeps SQLite from choosing a workspace-wide index
    * for it: without planner statistics SQLite prefers those over the record's
-   * own index and reads every row in the workspace to find a handful.
+   * own index and reads every row in the workspace to find a handful. Use it only
+   * when the record's column has an index; without one SQLite reads the whole table.
    */
   const inWorkspaceByRecord = (workspaceId: SQLWrapper): SQL => sql`+${workspaceId} = ${ws}`;
 
