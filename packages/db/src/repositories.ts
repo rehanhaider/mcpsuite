@@ -7,7 +7,7 @@
  * helper at the bottom of this file relies on every port call completing its
  * database work synchronously.
  */
-import { and, asc, count, desc, eq, inArray, isNull, like, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { and, asc, count, desc, eq, getTableColumns, inArray, isNull, like, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import Database from "better-sqlite3";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
@@ -18,6 +18,7 @@ import {
   todayIso,
   OpError,
   DEFAULT_WORKSPACE_SETTINGS,
+  PENDING_LIST_VALUE_MAX_BYTES,
   type Activity,
   type ActivityFilter,
   type ActorStamp,
@@ -46,6 +47,7 @@ import {
   type OfferingLink,
   type Page,
   type PendingAction,
+  type PendingActionListItem,
   type PendingStatus,
   type Person,
   type PersonFilter,
@@ -262,6 +264,13 @@ const mapPending = (r: Row<typeof t.pendingActions>): PendingAction => ({
   result: json(r.result, null),
   expiresAt: r.expiresAt,
 });
+
+/**
+ * A stored JSON column for a list: the text, or only its size in bytes when it
+ * is above the limit. SQLite knows the size without reading the text.
+ */
+const textOrSize = (column: SQLWrapper) =>
+  sql<string | number | null>`CASE WHEN octet_length(${column}) > ${PENDING_LIST_VALUE_MAX_BYTES} THEN octet_length(${column}) ELSE ${column} END`;
 
 const mapAudit = (r: Row<typeof t.auditEvents>): AuditEvent => ({
   id: r.id,
@@ -2306,13 +2315,22 @@ export function createPorts(db: Db, workspaceId: string): Ports {
       const conds = [eq(t.pendingActions.workspaceId, ws)];
       if (status) conds.push(eq(t.pendingActions.status, status));
       return db
-        .select()
+        .select({
+          ...getTableColumns(t.pendingActions),
+          input: textOrSize(t.pendingActions.input),
+          result: textOrSize(t.pendingActions.result),
+        })
         .from(t.pendingActions)
         .where(and(...conds))
         .orderBy(desc(t.pendingActions.requestedAt))
         .limit(200)
         .all()
-        .map(mapPending);
+        .map(({ input, result, ...r }): PendingActionListItem => ({
+          ...mapPending({ ...r, input: "{}", result: typeof result === "number" ? null : result }),
+          input: typeof input === "number" ? null : json(input, {}),
+          inputOmittedBytes: typeof input === "number" ? input : null,
+          resultOmittedBytes: typeof result === "number" ? result : null,
+        }));
     },
     async get(id) {
       const r = db

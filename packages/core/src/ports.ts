@@ -34,6 +34,7 @@ import type {
   OfferingLink,
   Page,
   PendingAction,
+  PendingActionListItem,
   PendingStatus,
   Person,
   PersonFilter,
@@ -328,7 +329,8 @@ export interface SavedViewPort {
 }
 
 export interface PendingActionPort {
-  list(status?: PendingStatus): Promise<PendingAction[]>;
+  /** Leaves out `input` and `result` values above PENDING_LIST_VALUE_MAX_BYTES and reports their size. */
+  list(status?: PendingStatus): Promise<PendingActionListItem[]>;
   get(id: string): Promise<PendingAction | null>;
   create(input: {
     operation: string;

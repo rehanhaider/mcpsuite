@@ -20,7 +20,8 @@ export const approvalOps = [
   defineOperation({
     name: "pendingAction.list",
     title: "List pending actions",
-    description: "List approval requests (default: status=pending).",
+    description:
+      "List approval requests (default: status=pending). A large stored input or result is left out: the field is null and inputOmittedBytes/resultOmittedBytes gives its size. Fetch it with pendingAction.get.",
     input: z.object({ status: z.enum(PENDING_STATUSES).optional().default("pending") }),
     minRole: "member",
     scope: "approvals",
@@ -30,7 +31,7 @@ export const approvalOps = [
   defineOperation({
     name: "pendingAction.get",
     title: "Get pending action",
-    description: "Fetch one approval request with its stored input and preview.",
+    description: "Fetch one approval request with its full stored input, preview and result.",
     input: z.object({ id: zId }),
     minRole: "member",
     scope: "approvals",

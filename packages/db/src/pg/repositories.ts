@@ -54,6 +54,7 @@ import {
   todayIso,
   OpError,
   DEFAULT_WORKSPACE_SETTINGS,
+  PENDING_LIST_VALUE_MAX_BYTES,
   type Activity,
   type ActivityFilter,
   type ActorStamp,
@@ -82,6 +83,7 @@ import {
   type OfferingLink,
   type Page,
   type PendingAction,
+  type PendingActionListItem,
   type PendingStatus,
   type Person,
   type PersonFilter,
@@ -522,6 +524,14 @@ const mapPending = (r: Row<typeof t.pendingActions>): PendingAction => ({
   result: (r.result ?? null) as Record<string, unknown> | null,
   expiresAt: iso(r.expiresAt),
 });
+
+/**
+ * A stored JSON column for a list: the object, or only its size in bytes when
+ * its text is above the limit. OFFSET 0 keeps the planner from inlining the
+ * size, which would convert a large value to text twice.
+ */
+const objectOrSize = (column: SQLWrapper) =>
+  sql<Record<string, unknown> | number | null>`(SELECT CASE WHEN s.bytes > ${PENDING_LIST_VALUE_MAX_BYTES} THEN to_jsonb(s.bytes) ELSE ${column} END FROM (SELECT octet_length(${column}::text) AS bytes OFFSET 0) s)`;
 
 const mapAudit = (r: Row<typeof t.auditEvents>): AuditEvent => ({
   id: r.id,
@@ -2778,13 +2788,24 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
       return run(async (x) => {
         const conds = [eq(t.pendingActions.workspaceId, ws)];
         if (status) conds.push(eq(t.pendingActions.status, status));
-        const rows = await x
+        // Limit first, so only the listed rows are measured.
+        const recent = x
           .select()
           .from(t.pendingActions)
           .where(and(...conds))
           .orderBy(desc(t.pendingActions.requestedAt))
-          .limit(200);
-        return rows.map(mapPending);
+          .limit(200)
+          .as("recent");
+        const rows = await x
+          .select({ ...recent._.selectedFields, input: objectOrSize(recent.input), result: objectOrSize(recent.result) })
+          .from(recent)
+          .orderBy(desc(recent.requestedAt));
+        return rows.map(({ input, result, ...r }): PendingActionListItem => ({
+          ...mapPending({ ...r, input: {}, result: typeof result === "number" ? null : result }),
+          input: typeof input === "number" ? null : (input ?? {}),
+          inputOmittedBytes: typeof input === "number" ? input : null,
+          resultOmittedBytes: typeof result === "number" ? result : null,
+        }));
       });
     },
     async get(id) {

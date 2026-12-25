@@ -13,6 +13,11 @@ export function formatMoneyMinor(amountMinor: number | null | undefined, currenc
   }
 }
 
+/** Rounded size of a value, in kB or MB. */
+export function formatBytes(bytes: number): string {
+  return bytes < 1_000_000 ? `${Math.max(1, Math.round(bytes / 1000))} kB` : `${(bytes / 1_000_000).toFixed(1)} MB`;
+}
+
 export function formatDate(iso: string | null | undefined): string {
   if (!iso) return "—";
   const d = new Date(iso);
