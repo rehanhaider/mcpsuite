@@ -27,6 +27,7 @@ import { listAccepts } from "@mcpsuite/core/domain";
 import { opQuery, useOp } from "~/lib/api.ts";
 import { chipClass, dotClass } from "~/lib/colors.ts";
 import { useCanRun } from "~/lib/use-can-run.ts";
+import { useDebounced } from "~/lib/use-debounced.ts";
 import { useIsAdmin } from "~/lib/use-is-admin.ts";
 import type { Page } from "@mcpsuite/core/domain";
 import { Button } from "~/components/ui/button";
@@ -42,15 +43,6 @@ interface PickerOption {
   id: string;
   label: string;
   sublabel?: string | null;
-}
-
-export function useDebounced(value: string, ms = 200): string {
-  const [debounced, setDebounced] = useState(value);
-  useEffect(() => {
-    const t = setTimeout(() => setDebounced(value), ms);
-    return () => clearTimeout(t);
-  }, [value, ms]);
-  return debounced;
 }
 
 /** Generic async combobox. Value is an id (or null). */

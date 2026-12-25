@@ -13,8 +13,8 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { SearchHit } from "@mcpsuite/core/domain";
 import { opQuery } from "~/lib/api.ts";
 import { chipClass } from "~/lib/colors.ts";
+import { useDebounced } from "~/lib/use-debounced.ts";
 import { useUi } from "~/store/ui.ts";
-import { useDebounced } from "~/components/pickers.tsx";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
@@ -66,6 +66,8 @@ export function CommandPalette() {
   const setOpen = useUi((s) => s.setPaletteOpen);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
+  // Enter was pressed before the results for the typed text arrived.
+  const [entered, setEntered] = useState(false);
   const navigate = useNavigate();
   const listRef = useRef<HTMLUListElement>(null);
 
@@ -84,13 +86,15 @@ export function CommandPalette() {
     if (!open) {
       setQuery("");
       setActive(0);
+      setEntered(false);
     }
   }, [open]);
 
   const trimmed = query.trim();
-  // Search once typing pauses. Until then there are no hits, so Enter never
-  // opens a result of the previous text.
-  const searchText = useDebounced(trimmed);
+  // Search once typing pauses, or at once on Enter. Until then there are no
+  // hits, so Enter never opens a result of the previous text.
+  const debounced = useDebounced(trimmed);
+  const searchText = entered ? trimmed : debounced;
   const settled = searchText === trimmed;
   const search = useQuery({
     ...opQuery<SearchHit[]>("search.global", { query: searchText, limit: 15 }),
@@ -98,6 +102,8 @@ export function CommandPalette() {
   });
 
   const hits: SearchHit[] = (settled ? search.data : undefined) ?? [];
+  const searching = trimmed.length >= 2 && (!settled || search.isFetching);
+  const waiting = trimmed.length >= 2 && (!settled || search.isPending);
 
   const navMatches = useMemo(
     () =>
@@ -148,6 +154,12 @@ export function CommandPalette() {
   useEffect(() => setActive(0), [items.length, trimmed]);
 
   useEffect(() => {
+    if (!entered || waiting) return;
+    setEntered(false);
+    items[0]?.go();
+  }, [entered, waiting, items]);
+
+  useEffect(() => {
     listRef.current?.children[active]?.scrollIntoView({ block: "nearest" });
   }, [active]);
 
@@ -163,7 +175,10 @@ export function CommandPalette() {
           className="h-auto rounded-none border-x-0 border-t-0 bg-transparent px-4 py-3 shadow-none focus-visible:ring-0 dark:bg-transparent"
           placeholder="Search leads, companies, people, deals…"
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setEntered(false);
+          }}
           onKeyDown={(e) => {
             if (e.key === "Escape") setOpen(false);
             if (e.key === "ArrowDown") {
@@ -176,17 +191,19 @@ export function CommandPalette() {
             }
             if (e.key === "Enter") {
               e.preventDefault();
-              items[active]?.go();
+              // The first row may still change; a row picked with the arrows will not.
+              if (waiting && active === 0) setEntered(true);
+              else items[active]?.go();
             }
           }}
         />
         <ul ref={listRef} className="max-h-80 overflow-y-auto p-1.5">
-          {(search.isFetching || !settled) && trimmed.length >= 2 ? (
+          {searching ? (
             <li className="px-3 py-2 text-xs text-muted-foreground">
               Searching…
             </li>
           ) : null}
-          {items.length === 0 ? (
+          {items.length === 0 && !searching ? (
             <li className="px-3 py-6 text-center text-sm text-muted-foreground">
               No results
             </li>
