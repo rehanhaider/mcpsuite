@@ -461,6 +461,47 @@ describe("deals", () => {
     expect(after.lastActivityAt).toBe(lost.lastActivityAt);
   });
 
+  it("bulk stage moves change the same fields as a single move", async () => {
+    const [pipeline] = await ok(run(owner, "pipeline.list", { type: "deal" }));
+    const stageWith = (outcome: string | null) => pipeline.stages.find((s: any) => s.outcome === outcome);
+    const create = (title: string) => ok(run(owner, "deal.create", { title, probability: 35 }));
+    const outcomeOf = async (id: string) => {
+      const { stageId, status, probability, closedAt } = await ok(run(owner, "deal.get", { id }));
+      return { stageId, status, probability, closed: closedAt !== null };
+    };
+
+    // Won, then lost, then reopened: each step starts from the one before.
+    const [bulk, single] = [await create("Bulk"), await create("Single")];
+    for (const outcome of ["won", "lost", null]) {
+      const stage = stageWith(outcome);
+      await ok(run(owner, "bulk.updateStage", { entityType: "deal", ids: [bulk.id], stageId: stage.id }));
+      await ok(run(owner, "deal.updateStage", { id: single.id, stageId: stage.id }));
+      const after = await outcomeOf(bulk.id);
+      expect(after).toMatchObject({ stageId: stage.id, status: outcome ?? "open", closed: outcome !== null });
+      expect(after).toEqual(await outcomeOf(single.id));
+    }
+  });
+
+  it("bulk stage moves leave deals already closed in that stage alone", async () => {
+    const [pipeline] = await ok(run(owner, "pipeline.list", { type: "deal" }));
+    const wonStage = pipeline.stages.find((s: any) => s.outcome === "won");
+    const deal = await ok(run(owner, "deal.create", { title: "Won last year" }));
+    await ok(run(owner, "deal.markWon", { id: deal.id }));
+    const lastYear = "2025-03-01T09:00:00.000Z";
+    await ports.deals.update(deal.id, { closedAt: lastYear, probability: 90 });
+    const move = () => ok(run(owner, "bulk.updateStage", { entityType: "deal", ids: [deal.id], stageId: wonStage.id }));
+
+    await move();
+    expect(await ok(run(owner, "deal.get", { id: deal.id }))).toMatchObject({ status: "won", closedAt: lastYear, probability: 90 });
+
+    // An earlier bulk move could leave a deal open in a won stage; moving it there again closes it.
+    await ports.deals.update(deal.id, { status: "open", closedAt: null });
+    await move();
+    const repaired = await ok(run(owner, "deal.get", { id: deal.id }));
+    expect(repaired.status).toBe("won");
+    expect(repaired.closedAt).toBeTruthy();
+  });
+
   it("updateStage returns the deal with lastActivityAt", async () => {
     const deal = await ok(run(owner, "deal.create", { title: "Stage move" }));
     expect(deal.lastActivityAt).toBeNull();
