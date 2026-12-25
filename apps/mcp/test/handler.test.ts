@@ -142,8 +142,13 @@ describe("handleMcpRequest", () => {
       runtime,
     );
     expect(list.status).toBe(200);
-    const listPayload = (await list.json()) as { result: { tools: Array<{ name: string }> } };
+    const listPayload = (await list.json()) as {
+      result: { tools: Array<{ name: string; inputSchema: { type: string; properties?: Record<string, unknown> } }> };
+    };
     expect(listPayload.result.tools.map((t) => t.name)).toContain("company_list");
+    const inputSchema = (name: string) => listPayload.result.tools.find((t) => t.name === name)?.inputSchema;
+    expect(inputSchema("company_list")).toMatchObject({ type: "object", properties: { search: {}, limit: {} } });
+    expect(inputSchema("stats_home")).toMatchObject({ type: "object" });
   });
 
   it("rejects tool calls for a locked workspace at the JSON-RPC layer", async () => {
