@@ -14,6 +14,7 @@ import type { SearchHit } from "@mcpsuite/core/domain";
 import { opQuery } from "~/lib/api.ts";
 import { chipClass } from "~/lib/colors.ts";
 import { useUi } from "~/store/ui.ts";
+import { useDebounced } from "~/components/pickers.tsx";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
@@ -87,12 +88,16 @@ export function CommandPalette() {
   }, [open]);
 
   const trimmed = query.trim();
+  // Search once typing pauses. Until then there are no hits, so Enter never
+  // opens a result of the previous text.
+  const searchText = useDebounced(trimmed);
+  const settled = searchText === trimmed;
   const search = useQuery({
-    ...opQuery<SearchHit[]>("search.global", { query: trimmed, limit: 15 }),
-    enabled: open && trimmed.length >= 2,
+    ...opQuery<SearchHit[]>("search.global", { query: searchText, limit: 15 }),
+    enabled: open && settled && searchText.length >= 2,
   });
 
-  const hits: SearchHit[] = search.data ?? [];
+  const hits: SearchHit[] = (settled ? search.data : undefined) ?? [];
 
   const navMatches = useMemo(
     () =>
@@ -176,7 +181,7 @@ export function CommandPalette() {
           }}
         />
         <ul ref={listRef} className="max-h-80 overflow-y-auto p-1.5">
-          {search.isFetching && trimmed.length >= 2 ? (
+          {(search.isFetching || !settled) && trimmed.length >= 2 ? (
             <li className="px-3 py-2 text-xs text-muted-foreground">
               Searching…
             </li>

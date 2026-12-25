@@ -44,7 +44,7 @@ interface PickerOption {
   sublabel?: string | null;
 }
 
-function useDebounced(value: string, ms = 200): string {
+export function useDebounced(value: string, ms = 200): string {
   const [debounced, setDebounced] = useState(value);
   useEffect(() => {
     const t = setTimeout(() => setDebounced(value), ms);
