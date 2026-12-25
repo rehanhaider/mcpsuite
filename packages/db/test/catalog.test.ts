@@ -500,6 +500,9 @@ describe("deals", () => {
     const repaired = await ok(run(owner, "deal.get", { id: deal.id }));
     expect(repaired.status).toBe("won");
     expect(repaired.closedAt).toBeTruthy();
+    // Only the move that closed it is on the timeline, next to markWon's own entry.
+    const { items } = await ok(run(owner, "activity.list", { dealId: deal.id }));
+    expect(items.filter((a: any) => a.kind === "status_change")).toHaveLength(2);
   });
 
   it("updateStage returns the deal with lastActivityAt", async () => {

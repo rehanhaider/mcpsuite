@@ -84,7 +84,7 @@ export const bulkOps = [
             const closes = stage.outcome === "won" || stage.outcome === "lost";
             const settled = d.stageId === stageId && (!closes || d.status === stage.outcome);
             await op.ports.deals.update(id, settled ? { stageId } : dealStageChange(d, stage, nowIso()));
-            if (d.stageId !== stageId) {
+            if (!settled) {
               const from = await op.ports.pipelines.getStage(d.stageId);
               await logDealStageChange(op, d, stage.name, from?.name);
               await op.ports.deals.update(id, { lastActivityAt: nowIso() });
