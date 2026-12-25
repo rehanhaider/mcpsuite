@@ -212,6 +212,8 @@ export interface DealPort {
   stageStats(
     pipelineId: string,
   ): Promise<Array<{ stageId: string; count: number; sums: Record<string, number>; weighted: Record<string, number> }>>;
+  /** Summed amount of open, unarchived deals per currency, most recently updated currency first. */
+  openValueByCurrency(): Promise<Record<string, number>>;
 }
 
 export interface OfferingPort {
@@ -358,6 +360,8 @@ export interface AuditPort {
     limit: number;
     offset: number;
   }): Promise<Page<AuditEvent>>;
+  /** The newest events by one kind of actor, without counting the rest of the log. */
+  recent(filter: { actorType: ActorType; limit: number }): Promise<AuditEvent[]>;
 }
 
 export interface McpClientPort {

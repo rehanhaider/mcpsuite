@@ -1511,6 +1511,18 @@ export function createPorts(db: Db, workspaceId: string): Ports {
       }
       return [...byStage.values()];
     },
+    async openValueByCurrency() {
+      const rows = sqlite
+        .prepare(
+          `SELECT currency, SUM(amount_minor) AS total
+           FROM deals
+           WHERE workspace_id = ? AND status = 'open' AND archived_at IS NULL AND amount_minor IS NOT NULL
+           GROUP BY currency
+           ORDER BY MAX(updated_at) DESC`,
+        )
+        .all(ws) as Array<{ currency: string; total: number }>;
+      return Object.fromEntries(rows.map((r) => [r.currency, r.total]));
+    },
   };
 
   // --- offerings -------------------------------------------------------------
@@ -2355,6 +2367,16 @@ export function createPorts(db: Db, workspaceId: string): Ports {
         .offset(filter.offset)
         .all();
       return { items: rows.map(mapAudit), total };
+    },
+    async recent({ actorType, limit }) {
+      return db
+        .select()
+        .from(t.auditEvents)
+        .where(and(eq(t.auditEvents.workspaceId, ws), eq(t.auditEvents.actorType, actorType)))
+        .orderBy(desc(t.auditEvents.createdAt))
+        .limit(limit)
+        .all()
+        .map(mapAudit);
     },
   };
 

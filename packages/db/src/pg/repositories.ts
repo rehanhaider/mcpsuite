@@ -1961,6 +1961,19 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
         return [...byStage.values()];
       });
     },
+    async openValueByCurrency() {
+      return run(async (x) => {
+        const rows = await execRows<{ currency: string; total: unknown }>(
+          x,
+          sql`SELECT d.currency AS currency, SUM(d.amount_minor) AS total
+              FROM ${t.deals} d
+              WHERE d.workspace_id = ${ws} AND d.status = 'open' AND d.archived_at IS NULL AND d.amount_minor IS NOT NULL
+              GROUP BY d.currency
+              ORDER BY MAX(d.updated_at) DESC`,
+        );
+        return Object.fromEntries(rows.map((r) => [r.currency, num(r.total)]));
+      });
+    },
   };
 
   // --- offerings -------------------------------------------------------------
@@ -2851,6 +2864,17 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
           .limit(filter.limit)
           .offset(filter.offset);
         return { items: rows.map(mapAudit), total: totalRow?.n ?? 0 };
+      });
+    },
+    async recent({ actorType, limit }) {
+      return run(async (x) => {
+        const rows = await x
+          .select()
+          .from(t.auditEvents)
+          .where(and(eq(t.auditEvents.workspaceId, ws), eq(t.auditEvents.actorType, actorType)))
+          .orderBy(desc(t.auditEvents.createdAt))
+          .limit(limit);
+        return rows.map(mapAudit);
       });
     },
   };
