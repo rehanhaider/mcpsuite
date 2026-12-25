@@ -811,7 +811,8 @@ describe.runIf(enabled)("postgres OpenAuth identity model (crm_app under forced 
     url.pathname = `/${AUTH_DB}`;
     const lossy = await connectPg({ databaseUrl: url.toString(), max: 1 });
     try {
-      const one = () => lossy.db.transaction(async (tx) => (await tx.execute(sql`SELECT 1 AS n`)).rows);
+      const one = () =>
+        lossy.db.transaction(async (tx) => ((await tx.execute(sql`SELECT 1 AS n`)) as unknown as { rows: unknown[] }).rows);
       await expect(one()).rejects.toThrow();
       await expect(one()).rejects.toThrow();
       cutAtBegin = false;
