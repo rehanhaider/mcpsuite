@@ -9,12 +9,16 @@
  */
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import type { ZodRawShape } from "zod";
 import type { z } from "zod";
 import type { OperationDef, OpResult, RequestContext } from "@mcpsuite/core";
 import { WORKSPACE_LOCKED_MESSAGE, workspaceLockedResult, type AnyRuntime } from "@mcpsuite/db";
 
 export const SERVER_INFO = { name: "mcpsuite-crm", version: "0.1.0" } as const;
+
+/** Shared by every server: HTTP builds one server per request, and a validator each would be built and dropped unused. */
+const jsonSchemaValidator = new AjvJsonSchemaValidator();
 
 /**
  * Who the server acts as. A function is called before every tool call and
@@ -137,6 +141,7 @@ export function createMcpServer(
 ): McpServer {
   const resolveContext = typeof source === "function" ? source : async () => source;
   const server = new McpServer(SERVER_INFO, {
+    jsonSchemaValidator,
     ...(onPendingApproval ? { capabilities: { extensions: { "io.modelcontextprotocol/tasks": {} } } } : {}),
     instructions:
       "mcpsuite CRM — agent-native sales CRM. Naming: engagements are outreach leads; deals carry money. " +
@@ -277,13 +282,15 @@ function registerTool(
   onPendingApproval?: (requestId: string | number, result: Extract<OpResult, { status: "pending_approval" }>) => void,
 ): void {
   const objectSchema = op.input as unknown as z.ZodObject<ZodRawShape>;
-  const shape: ZodRawShape = typeof objectSchema.shape === "object" ? objectSchema.shape : {};
+  // Pass the catalog's own schema: given a raw shape, the SDK builds a new zod
+  // object per tool, and over HTTP that is every tool on every request.
+  const hasInputs = typeof objectSchema.shape === "object" && Object.keys(objectSchema.shape).length > 0;
   server.registerTool(
     toolName(op.name),
     {
       title: op.title,
       description: op.risk ? `${op.description} [risk: ${op.risk}]` : op.description,
-      inputSchema: shape,
+      inputSchema: hasInputs ? objectSchema : {},
     },
     async (args: Record<string, unknown>, extra) => {
       const ctx = await resolveContext();
