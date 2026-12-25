@@ -2,12 +2,18 @@
 # Launcher for the mcpsuite web app (TanStack Start, production build via srvx).
 # Runs as an always-on systemd user service; reachable from Windows over WSL's
 # localhost forwarding at http://localhost:2222.
-# Builds on first run if the production bundle is missing. Uses mise's absolute
-# path so it does not depend on a login shell having mise on PATH.
+# Builds on first run if the production bundle is missing. Adds mise's install
+# directory to PATH so it does not depend on a login shell.
+# Runs srvx directly instead of through pnpm, whose processes would otherwise
+# stay in memory for as long as the server does.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export PATH="$HOME/.local/bin:$PATH"
 if [ ! -f apps/web/dist/server/server.js ]; then
   echo "[mcpsuite-web] no production build found — building..."
-  /home/rehan/.local/bin/mise exec -- pnpm -s build
+  mise exec -- pnpm -s build
 fi
-exec /home/rehan/.local/bin/mise exec -- pnpm -s start
+cd apps/web
+# Same flags as the `start` script in apps/web/package.json.
+exec mise exec -- node_modules/.bin/srvx serve --prod --dir . \
+  --entry dist/server/server.js --static dist/client --port 2222

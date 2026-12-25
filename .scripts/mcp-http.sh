@@ -2,7 +2,10 @@
 # Launcher for the mcpsuite-crm MCP HTTP (Streamable HTTP) server.
 # Runs as an always-on systemd user service; the Claude Desktop app connects to
 # it over WSL's localhost forwarding (http://localhost:8765/mcp).
-# Uses mise's absolute path so it does not need a login shell.
+# Adds mise's install directory to PATH so it does not need a login shell.
+# Runs node directly instead of through pnpm, whose processes would otherwise
+# stay in memory for as long as the server does.
 set -euo pipefail
-cd "$(dirname "$0")/.."
-exec /home/rehan/.local/bin/mise exec -- pnpm -s mcp:http
+cd "$(dirname "$0")/../apps/mcp"
+export PATH="$HOME/.local/bin:$PATH"
+exec mise exec -- node --import tsx src/http.ts
