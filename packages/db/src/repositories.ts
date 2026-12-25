@@ -353,6 +353,15 @@ export function createPorts(db: Db, workspaceId: string): Ports {
     return row ? { ...DEFAULT_WORKSPACE_SETTINGS, ...json<Partial<WorkspaceSettings>>(row.settings, {}) } : DEFAULT_WORKSPACE_SETTINGS;
   };
 
+  /**
+   * The workspace filter for a query that is also narrowed to one record or to
+   * a set of ids. The unary + keeps SQLite from choosing a workspace-wide index
+   * for it: without planner statistics SQLite prefers those over the record's
+   * own index and reads every row in the workspace to find a handful. Use it only
+   * when the record's column has an index; without one SQLite reads the whole table.
+   */
+  const inWorkspaceByRecord = (workspaceId: SQLWrapper): SQL => sql`+${workspaceId} = ${ws}`;
+
   /** Batched id→name lookups used to denormalize list rows. */
   const companyNames = (ids: Array<string | null>): Map<string, string> => {
     const wanted = [...new Set(ids.filter((x): x is string => x != null))];
@@ -360,7 +369,7 @@ export function createPorts(db: Db, workspaceId: string): Ports {
     const rows = db
       .select({ id: t.companies.id, name: t.companies.name })
       .from(t.companies)
-      .where(and(eq(t.companies.workspaceId, ws), inArray(t.companies.id, wanted)))
+      .where(and(inWorkspaceByRecord(t.companies.workspaceId), inArray(t.companies.id, wanted)))
       .all();
     return new Map(rows.map((r) => [r.id, r.name]));
   };
@@ -371,7 +380,7 @@ export function createPorts(db: Db, workspaceId: string): Ports {
     const rows = db
       .select({ id: t.people.id, name: t.people.name })
       .from(t.people)
-      .where(and(eq(t.people.workspaceId, ws), inArray(t.people.id, wanted)))
+      .where(and(inWorkspaceByRecord(t.people.workspaceId), inArray(t.people.id, wanted)))
       .all();
     return new Map(rows.map((r) => [r.id, r.name]));
   };
@@ -386,14 +395,6 @@ export function createPorts(db: Db, workspaceId: string): Ports {
   /** Contact-list membership condition via EXISTS. */
   const listCondition = (entityType: ListableType, entityIdCol: SQL, listId: string): SQL =>
     sql`EXISTS (SELECT 1 FROM list_members lm WHERE lm.entity_type = ${entityType} AND lm.entity_id = ${entityIdCol} AND lm.list_id = ${listId})`;
-
-  /**
-   * The workspace filter for a list that is also narrowed to one record. The
-   * unary + keeps SQLite from choosing a workspace-wide index for it: without
-   * planner statistics SQLite prefers those over the record's own index and
-   * reads every row in the workspace to find a handful.
-   */
-  const inWorkspaceByRecord = (workspaceId: SQLWrapper): SQL => sql`+${workspaceId} = ${ws}`;
 
   const likeAll = (q: string, cols: SQL[]): SQL => {
     const pattern = `%${q.trim().toLowerCase()}%`;
@@ -2383,7 +2384,11 @@ export function createPorts(db: Db, workspaceId: string): Ports {
       return mapAudit(db.select().from(t.auditEvents).where(eq(t.auditEvents.id, id)).get()!);
     },
     async list(filter) {
-      const conds: SQL[] = [eq(t.auditEvents.workspaceId, ws) as unknown as SQL];
+      const conds: SQL[] = [
+        filter.entityType && filter.entityId
+          ? inWorkspaceByRecord(t.auditEvents.workspaceId)
+          : (eq(t.auditEvents.workspaceId, ws) as unknown as SQL),
+      ];
       if (filter.actorType) conds.push(eq(t.auditEvents.actorType, filter.actorType) as unknown as SQL);
       if (filter.operation) conds.push(like(t.auditEvents.operation, `${filter.operation}%`) as unknown as SQL);
       if (filter.entityType) conds.push(eq(t.auditEvents.entityType, filter.entityType) as unknown as SQL);
@@ -2394,7 +2399,8 @@ export function createPorts(db: Db, workspaceId: string): Ports {
         .select()
         .from(t.auditEvents)
         .where(where)
-        .orderBy(desc(t.auditEvents.createdAt))
+        // rowid: events recorded at the same time stay newest first, whichever index is read.
+        .orderBy(desc(t.auditEvents.createdAt), sql`${t.auditEvents}.rowid DESC`)
         .limit(filter.limit)
         .offset(filter.offset)
         .all();

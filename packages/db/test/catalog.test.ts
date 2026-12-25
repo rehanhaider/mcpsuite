@@ -532,6 +532,74 @@ describe("lists for one record", () => {
   });
 });
 
+describe("company and person names on list rows", () => {
+  const page = { includeArchived: false, sort: "createdAt", dir: "asc", limit: 10, offset: 0 } as const;
+
+  it("are looked up by id, not by reading the whole workspace", async () => {
+    // SQLite only leaves the primary key for a workspace index from three ids up.
+    for (const name of ["Ada", "Bo", "Cy", "Di"]) {
+      const company = await ok(run(owner, "company.create", { name: `${name} Ltd` }));
+      const person = await ok(run(owner, "person.create", { name, companyId: company.id }));
+      await ok(run(owner, "engagement.create", { title: name, companyId: company.id, personId: person.id }));
+      await ok(run(owner, "deal.create", { title: name, companyId: company.id, primaryPersonId: person.id }));
+    }
+    for (const [table, list] of [
+      ["companies", () => ports.people.list(page)],
+      ["companies", () => ports.engagements.list(page)],
+      ["people", () => ports.engagements.list(page)],
+      ["companies", () => ports.deals.list(page)],
+      ["people", () => ports.deals.list(page)],
+    ] as const) {
+      expect(await plansFor(table, list)).toEqual([`SEARCH ${table} USING INDEX sqlite_autoindex_${table}_1 (id=?)`]);
+    }
+    const { items } = await ports.deals.list(page);
+    expect(items.map((d) => [d.companyName, d.primaryPersonName])).toEqual([["Ada Ltd", "Ada"], ["Bo Ltd", "Bo"], ["Cy Ltd", "Cy"], ["Di Ltd", "Di"]]);
+  });
+
+  it("stay hidden when the id belongs to another workspace", async () => {
+    const otherWs = "other-workspace";
+    db.$client.prepare("INSERT INTO workspaces (id, name, created_at, updated_at) VALUES (?, 'Other', '', '')").run(otherWs);
+    const other = createPorts(db, otherWs);
+    const own = await ports.companies.create({ name: "Same name" });
+    const ownPerson = await ports.people.create({ name: "Same person" });
+    const foreign = await other.companies.create({ name: "Same name" });
+    const foreignPerson = await other.people.create({ name: "Same person" });
+    for (const [title, companyId, personId] of [["own", own.id, ownPerson.id], ["foreign", foreign.id, foreignPerson.id]] as const) {
+      const lead = await ok(run(owner, "engagement.create", { title }));
+      const deal = await ok(run(owner, "deal.create", { title }));
+      db.$client.prepare("UPDATE engagements SET company_id = ?, person_id = ? WHERE id = ?").run(companyId, personId, lead.id);
+      db.$client.prepare("UPDATE deals SET company_id = ?, primary_person_id = ? WHERE id = ?").run(companyId, personId, deal.id);
+    }
+    const leads = Object.fromEntries((await ports.engagements.list(page)).items.map((e) => [e.title, [e.companyName, e.personName]]));
+    const deals = Object.fromEntries((await ports.deals.list(page)).items.map((d) => [d.title, [d.companyName, d.primaryPersonName]]));
+    for (const names of [leads, deals]) expect(names).toEqual({ own: ["Same name", "Same person"], foreign: [null, null] });
+  });
+});
+
+describe("audit events of one record", () => {
+  it("are read through the record's index, newest first, for this workspace only", async () => {
+    const stamp = db.$client.prepare(
+      `INSERT INTO audit_events (id, workspace_id, operation, entity_type, entity_id, summary, actor_type, surface, created_at)
+       VALUES (?, ?, 'deal.update', 'deal', 'x', ?, 'human', 'web', '2999-01-10')`,
+    );
+    for (const n of [1, 2, 3]) {
+      stamp.run(`own-${n}`, workspaceId, `own ${n}`);
+      stamp.run(`foreign-${n}`, "other-workspace", `foreign ${n}`);
+    }
+    const page = { limit: 10, offset: 0 };
+    for (const filter of [{ entityType: "deal", entityId: "x" }, { entityType: "deal" }, { entityId: "x" }]) {
+      const { items, total } = await ports.audit.list({ ...filter, ...page });
+      expect(items.map((e) => e.summary)).toEqual(["own 3", "own 2", "own 1"]);
+      expect(total).toBe(3);
+    }
+    const plans = await plansFor("audit_events", () => ports.audit.list({ entityType: "deal", entityId: "x", ...page }));
+    expect(plans).toHaveLength(2); // the count and the page
+    for (const plan of plans) expect(plan).toContain("audit_entity_ix");
+    const [all] = (await plansFor("audit_events", () => ports.audit.list(page))).slice(-1);
+    expect(all).toBe("SEARCH audit_events USING INDEX audit_ws_ix (workspace_id=?)");
+  });
+});
+
 describe("tasks", () => {
   it("create, complete, and home stats overdue bucket", async () => {
     const task = await ok(run(owner, "task.create", { title: "Follow up", dueAt: "2020-01-01" }));
