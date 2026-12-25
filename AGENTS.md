@@ -38,6 +38,24 @@ make smoke            exercise every catalog operation and clean up
 docker compose up -d  run web and MCP with ./data persisted
 ```
 
+## Compute
+
+`make typecheck` costs about 100 CPU-seconds and `make test` starts several
+workers and child servers, so checks running side by side slow each other down
+and make tests with time limits fail.
+
+- Run one full check at a time. Never run `make typecheck`, `make test`, or
+  `make build` in parallel with each other.
+- While editing, run only what the change touches, such as
+  `pnpm --filter @mcpsuite/db test catalog`. Run the full checks once, on the
+  tree you are about to commit.
+- When a subagent reports a passing full check, do not repeat it on the same
+  unchanged tree.
+- Work on at most five issues at once on a 4-core machine. Ten at once pushed
+  the load average to 70 and made 21 test runs time out.
+- When a test times out, look at `uptime` first. If the machine is overloaded,
+  rerun that test alone later instead of raising its time limit.
+
 ## Operation catalog
 
 Every query and mutation goes through `runOperation` in
