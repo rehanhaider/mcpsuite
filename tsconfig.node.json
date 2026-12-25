@@ -1,11 +1,14 @@
 {
-  // One program for every Node package, used by the root `typecheck` script.
+  // One program for the Node packages, used by the root `typecheck` script.
   // They share compiler options, so the source and library types they have in
-  // common are checked once instead of once per dependent package.
+  // common are checked once instead of once per dependent package. Core is
+  // checked by its own config: browser code imports it, so it must typecheck
+  // without the Node globals this program contains.
   "extends": "./tsconfig.base.json",
   "compilerOptions": {
     "incremental": true,
     "tsBuildInfoFile": "./node_modules/.cache/typecheck/node.tsbuildinfo"
   },
-  "include": ["packages/*/src/**/*.ts", "packages/*/test/**/*.ts", "apps/mcp/src/**/*.ts"]
+  "include": ["packages/*/src/**/*.ts", "packages/*/test/**/*.ts", "apps/mcp/src/**/*.ts"],
+  "exclude": ["packages/core"]
 }
