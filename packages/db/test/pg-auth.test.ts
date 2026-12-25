@@ -20,6 +20,7 @@
  * Without PG_TESTS=1 and DATABASE_URL the whole file self-skips.
  */
 import { createHash } from "node:crypto";
+import { connect, createServer, type AddressInfo } from "node:net";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { OpError, type ActorStamp, type User } from "@mcpsuite/core";
@@ -788,6 +789,40 @@ describe.runIf(enabled)("postgres OpenAuth identity model (crm_app under forced 
       await lossy.close();
     }
   });
+
+  it("gets a connection back that is lost while its transaction begins", async () => {
+    // Drizzle releases the client only once BEGIN has succeeded, so with one
+    // connection in the pool a loss before that would block everything after it.
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const target = new URL(process.env.DATABASE_URL!);
+    let cutAtBegin = true;
+    const proxy = createServer((client) => {
+      const server = connect(Number(target.port || 5432), target.hostname);
+      for (const socket of [client, server]) socket.on("error", () => {});
+      client.on("close", () => server.destroy());
+      server.on("close", () => client.destroy());
+      client.on("data", (data) => (cutAtBegin && data.includes("begin") ? client.destroy() : server.write(data)));
+      server.pipe(client);
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+    const url = new URL(target);
+    url.hostname = "127.0.0.1";
+    url.port = String((proxy.address() as AddressInfo).port);
+    url.pathname = `/${AUTH_DB}`;
+    const lossy = await connectPg({ databaseUrl: url.toString(), max: 1 });
+    try {
+      const one = () => lossy.db.transaction(async (tx) => (await tx.execute(sql`SELECT 1 AS n`)).rows);
+      await expect(one()).rejects.toThrow();
+      await expect(one()).rejects.toThrow();
+      cutAtBegin = false;
+      expect(await one()).toEqual([{ n: 1 }]);
+      expect(log).toHaveBeenCalledTimes(2);
+    } finally {
+      log.mockRestore();
+      await lossy.close();
+      await new Promise((resolve) => proxy.close(resolve));
+    }
+  }, 10_000);
 });
 
 // Registered only when disabled, so the PostgreSQL CI job reports 0 skipped.

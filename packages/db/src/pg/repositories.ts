@@ -212,9 +212,19 @@ export async function connectPg(options: PgConnectOptions): Promise<PgHandle> {
     // is enough. Each client needs its own listener: the pool's covers idle
     // connections only, not one a transaction holds. A client may report the
     // same loss twice; the first report names the cause.
+    const inUse = new Set<unknown>();
+    created.on("acquire", (client: unknown) => inUse.add(client));
+    created.on("release", (_error: unknown, client: unknown) => inUse.delete(client));
     created.on("error", () => {});
     created.on("connect", (client: any) => {
-      client.once("error", (e: Error) => console.error(`[mcpsuite] PostgreSQL connection lost: ${e.message}`));
+      client.once("error", (e: Error) => {
+        console.error(`[mcpsuite] PostgreSQL connection lost: ${e.message}`);
+        if (!inUse.has(client)) return;
+        // Drizzle never releases a client it loses during BEGIN, which would
+        // use up the pool. Release it here; the holder's own call does nothing.
+        client.release(e);
+        client.release = () => {};
+      });
       client.on("error", () => {});
     });
     pool = created as PgPoolLike;
