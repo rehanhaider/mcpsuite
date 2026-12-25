@@ -205,7 +205,19 @@ export async function connectPg(options: PgConnectOptions): Promise<PgHandle> {
       );
     }
     const Pool = (pgModule.default ?? pgModule).Pool;
-    pool = new Pool({ connectionString: options.databaseUrl, max: options.max ?? 5 }) as PgPoolLike;
+    const created = new Pool({ connectionString: options.databaseUrl, max: options.max ?? 5 });
+    // The driver reports a lost connection (server restart, failover) as an
+    // "error" event, which ends the process when nothing listens. The query in
+    // progress still rejects and the pool replaces the connection, so logging
+    // is enough. Each client needs its own listener: the pool's covers idle
+    // connections only, not one a transaction holds. A client may report the
+    // same loss twice; the first report names the cause.
+    created.on("error", () => {});
+    created.on("connect", (client: any) => {
+      client.once("error", (e: Error) => console.error(`[mcpsuite] PostgreSQL connection lost: ${e.message}`));
+      client.on("error", () => {});
+    });
+    pool = created as PgPoolLike;
   }
   // drizzle-orm/node-postgres imports "pg" at module top level, so it must be
   // loaded lazily too (drizzle-orm itself is installed).
