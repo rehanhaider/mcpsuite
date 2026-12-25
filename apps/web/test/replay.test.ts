@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { callOp } from "../src/lib/api.ts";
+import { opQuery, saveOp } from "../src/lib/api.ts";
 import { answerOnce } from "../src/server/replay.ts";
 
 const requests = vi.hoisted((): Array<{ requestId?: string }> => []);
@@ -43,11 +43,17 @@ describe("a request the browser sends again", () => {
   });
 
   it("is told apart from a second click, which gets its own id", async () => {
-    await callOp("task.create", { title: "Call Ada" });
-    await callOp("task.create", { title: "Call Ada" });
+    await saveOp("task.create", { title: "Call Ada" });
+    await saveOp("task.create", { title: "Call Ada" });
     const [first, second] = requests.map((r) => r.requestId);
     expect(first).toMatch(/^[0-9a-z-]{8,64}$/);
     expect(second).toMatch(/^[0-9a-z-]{8,64}$/);
     expect(second).not.toBe(first);
+  });
+
+  it("has no id when it only loads a list, so its reply is not kept", async () => {
+    requests.length = 0;
+    await (opQuery("pendingAction.list").queryFn as () => Promise<unknown>)();
+    expect(requests).toEqual([{ name: "pendingAction.list", input: {}, requestId: undefined }]);
   });
 });

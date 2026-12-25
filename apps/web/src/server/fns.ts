@@ -30,8 +30,8 @@ import { currentSession, requireContext, setSessionCookie, revokeSession } from 
  * forced-password-change gate lives inside runtime.run itself so it covers
  * every surface (web, /api/ops, MCP) with the same typed error.
  *
- * `requestId` names one `callOp` call, so a write the browser sends twice
- * runs once (see replay.ts). Pages loaded before an update send none.
+ * `requestId` names one `saveOp` call, so a change the browser sends twice
+ * runs once (see replay.ts). Queries, and pages loaded before an update, send none.
  */
 export const op = createServerFn({ method: "POST" })
   .validator(z.object({ name: z.string().min(1), input: z.unknown().optional(), requestId: z.string().max(64).optional() }))
@@ -47,7 +47,7 @@ export const op = createServerFn({ method: "POST" })
         return JSON.stringify({ status: "error", error: internalErrorPayload(e, `op ${data.name}`) });
       }
     };
-    // Running a read twice does no harm, and its reply can be large.
+    // An export is a button too: running it twice does no harm, and its reply can be large.
     if (!data.requestId || runtime.catalog.get(data.name)?.scope === "read") return run();
     return answerOnce(`${ctx.workspaceId}:${ctx.userId}:${data.requestId}`, run);
   });

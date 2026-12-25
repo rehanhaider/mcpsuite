@@ -21,9 +21,7 @@ export class OpFailure extends Error {
   }
 }
 
-export async function callOp<T = unknown>(name: string, input: unknown = {}): Promise<T> {
-  // Not randomUUID: browsers offer it only over HTTPS and on localhost.
-  const requestId = Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(36)).join("-");
+export async function callOp<T = unknown>(name: string, input: unknown = {}, requestId?: string): Promise<T> {
   const result = JSON.parse(await op({ data: { name, input, requestId } })) as OpResult;
   if (result.status === "ok") return result.data as T;
   if (result.status === "pending_approval") {
@@ -31,6 +29,13 @@ export async function callOp<T = unknown>(name: string, input: unknown = {}): Pr
     throw new OpFailure("pending_approval", result.message);
   }
   throw new OpFailure(result.error.code, result.error.message, result.error.details, result.error.reference);
+}
+
+/** `callOp` for a change: with an id, so the server runs it once even if the browser sends it twice. */
+export function saveOp<T = unknown>(name: string, input: unknown): Promise<T> {
+  // Not randomUUID: browsers offer it only over HTTPS and on localhost.
+  const requestId = Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(36)).join("-");
+  return callOp<T>(name, input, requestId);
 }
 
 export function opQuery<T = unknown>(name: string, input: unknown = {}) {
@@ -99,7 +104,7 @@ export function useOp<TInput = Record<string, unknown>, TOut = unknown>(
 ) {
   const queryClient = useQueryClient();
   return useMutation<TOut, Error, TInput>({
-    mutationFn: (input: TInput) => callOp<TOut>(name, input),
+    mutationFn: (input: TInput) => saveOp<TOut>(name, input),
     onSuccess: (data) => {
       if (opts.invalidate !== false) invalidateAfter(queryClient, name);
       if (opts.successToast) toast.success(opts.successToast);
