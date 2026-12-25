@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { OpError } from "../errors.ts";
 import { nowIso } from "../ids.ts";
-import { zDealCreate, zDealFilter, zDealUpdate, zExpectedVersion, zId, type Deal } from "../domain.ts";
+import { dealStageChange, zDealCreate, zDealFilter, zDealUpdate, zExpectedVersion, zId, type Deal } from "../domain.ts";
 import { actorStamp } from "../context.ts";
 import { defineOperation, type OpCtx } from "./define.ts";
 import { audit, checkVersion, definedOnly, fieldChanges, found } from "./helpers.ts";
@@ -157,14 +157,7 @@ export const dealOps = [
       const from = pipeline.stages.find((s) => s.id === deal.stageId);
       const to = pipeline.stages.find((s) => s.id === stageId);
       if (!to) throw OpError.validation(`Stage ${stageId} is not part of pipeline "${pipeline.name}"`);
-      const patch: Partial<Deal> = { stageId, probability: to.probability ?? deal.probability };
-      if (to.outcome === "won" || to.outcome === "lost") {
-        patch.status = to.outcome;
-        patch.closedAt = nowIso();
-      } else if (deal.status !== "open") {
-        patch.status = "open";
-        patch.closedAt = null;
-      }
+      const patch = dealStageChange(deal, to, nowIso());
       await op.ports.deals.update(id, patch);
       await logDealStageChange(op, deal, to.name, from?.name, note);
       const updated = found(await op.ports.deals.get(id), "deal", id);

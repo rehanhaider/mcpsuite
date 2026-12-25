@@ -17,10 +17,11 @@ import type {
   Tag,
   User,
 } from "@mcpsuite/core/domain";
-import { listAccepts } from "@mcpsuite/core/domain";
+import { dealStageChange, listAccepts } from "@mcpsuite/core/domain";
 import { opQuery, useOp } from "~/lib/api.ts";
 import { chipClass } from "~/lib/colors.ts";
 import { daysUntil, formatMoneyMinor, relativeTime } from "~/lib/format.ts";
+import { useStageMoves } from "~/lib/stage-moves.ts";
 import { useCanRun } from "~/lib/use-can-run.ts";
 import { useIsAdmin } from "~/lib/use-is-admin.ts";
 import { BULK_OPERATIONS, BulkBar } from "~/components/BulkBar.tsx";
@@ -110,7 +111,7 @@ function DealsPage() {
   const lists = useQuery(opQuery<ContactListWithCounts[]>("list.list"));
   const eligibleLists = (lists.data ?? []).filter((l) => listAccepts(l, "deal"));
   const offerings = useQuery(opQuery<Offering[]>("offering.list"));
-  const moveStage = useOp("deal.updateStage");
+  const [items, moveStage] = useStageMoves("deal", deals.data?.items, search);
 
   const patch = (p: Partial<z.infer<typeof searchSchema>>) =>
     navigate({ search: (prev) => ({ ...prev, page: 0, ...p }), replace: true });
@@ -122,6 +123,11 @@ function DealsPage() {
     users.data?.find((u) => u.id === id)?.name ?? null;
   const stageOf = (stageId: string) =>
     pipelines.data?.flatMap((p) => p.stages).find((s) => s.id === stageId);
+  const moveDeal = (id: string, stageId: string) => {
+    const deal = items.find((d) => d.id === id);
+    const stage = stageOf(stageId);
+    if (deal && stage) moveStage(id, dealStageChange(deal, stage, new Date().toISOString()));
+  };
 
   const columns = useMemo<ColumnDef<DealListItem>[]>(
     () => [
@@ -425,14 +431,14 @@ function DealsPage() {
       {search.view === "board" ? (
         <Kanban
           stages={pipeline?.stages ?? []}
-          cards={(deals.data?.items ?? []).map((d) => ({
+          cards={items.map((d) => ({
             id: d.id,
             stageId: d.stageId,
             node: <DealCard deal={d} />,
           }))}
-          onMove={can("deal.updateStage") ? (id, stageId) => moveStage.mutate({ id, stageId }) : undefined}
+          onMove={can("deal.updateStage") ? moveDeal : undefined}
           columnFooter={(stage) => {
-            const inStage = (deals.data?.items ?? []).filter(
+            const inStage = items.filter(
               (d) => d.stageId === stage.id && d.amountMinor != null,
             );
             const byCcy: Record<string, number> = {};
@@ -451,7 +457,7 @@ function DealsPage() {
         />
       ) : (
         <DataTable
-          data={deals.data?.items ?? []}
+          data={items}
           columns={columns}
           total={deals.data?.total ?? 0}
           loading={deals.isLoading}

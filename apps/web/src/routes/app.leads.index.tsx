@@ -22,6 +22,7 @@ import { CHANNEL_HINTS } from "~/lib/channels.ts";
 import { opQuery, useOp } from "~/lib/api.ts";
 import { chipClass } from "~/lib/colors.ts";
 import { daysUntil, relativeTime } from "~/lib/format.ts";
+import { useStageMoves } from "~/lib/stage-moves.ts";
 import { useCanRun } from "~/lib/use-can-run.ts";
 import { useIsAdmin } from "~/lib/use-is-admin.ts";
 import { DataTable } from "~/components/DataTable.tsx";
@@ -117,7 +118,7 @@ function LeadsPage() {
   const eligibleLists = (lists.data ?? []).filter((l) => listAccepts(l, "engagement"));
   const offerings = useQuery(opQuery<Offering[]>("offering.list"));
 
-  const moveStage = useOp("engagement.updateStage");
+  const [items, moveStage] = useStageMoves("engagement", leads.data?.items, search);
 
   const patch = (p: Partial<z.infer<typeof searchSchema>>) =>
     navigate({ search: (prev) => ({ ...prev, page: 0, ...p }), replace: true });
@@ -439,16 +440,16 @@ function LeadsPage() {
       {search.view === "board" ? (
         <Kanban
           stages={pipeline?.stages ?? []}
-          cards={(leads.data?.items ?? []).map((e) => ({
+          cards={items.map((e) => ({
             id: e.id,
             stageId: e.stageId,
             node: <LeadCard lead={e} />,
           }))}
-          onMove={can("engagement.updateStage") ? (id, stageId) => moveStage.mutate({ id, stageId }) : undefined}
+          onMove={can("engagement.updateStage") ? (id, stageId) => moveStage(id, { stageId }) : undefined}
         />
       ) : (
         <DataTable
-          data={leads.data?.items ?? []}
+          data={items}
           columns={columns}
           total={leads.data?.total ?? 0}
           loading={leads.isLoading}
