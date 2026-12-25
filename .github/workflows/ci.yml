@@ -1,4 +1,5 @@
-# Lightweight PR/main gate: install, build, test, typecheck. No secrets, no
+# Lightweight PR/main gate: `check` builds and typechecks, `postgres` builds and
+# runs the SQLite and PostgreSQL suites, so no test runs twice. No secrets, no
 # publishing — safe on fork PRs (read-only token). Releases live in release.yml.
 name: CI
 
@@ -42,9 +43,6 @@ jobs:
       # the build and gitignored — typecheck on a fresh clone fails without it.
       - name: Build
         run: pnpm build
-
-      - name: Test
-        run: pnpm test
 
       - name: Typecheck
         run: pnpm typecheck
