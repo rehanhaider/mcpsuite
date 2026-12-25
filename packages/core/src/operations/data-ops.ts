@@ -258,22 +258,8 @@ export function buildDataOps(csvServices: CsvServices) {
           limit: 8,
           offset: 0,
         });
-        const agentEvents = await ports.audit.list({ actorType: "agent", limit: 10, offset: 0 });
+        const agentEvents = await ports.audit.recent({ actorType: "agent", limit: 10 });
         const counts = await ports.maintenance.counts();
-
-        const openDeals = await ports.deals.list({
-          status: "open",
-          includeArchived: false,
-          sort: "updatedAt",
-          dir: "desc",
-          limit: 500,
-          offset: 0,
-        });
-        const valueByCurrency: Record<string, number> = {};
-        for (const d of openDeals.items) {
-          if (d.amountMinor == null) continue;
-          valueByCurrency[d.currency] = (valueByCurrency[d.currency] ?? 0) + d.amountMinor;
-        }
 
         // Filter "today" out of upcoming to avoid duplication.
         const upcomingItems = upcoming.items.filter((t) => (t.dueAt ?? "").slice(0, 10) > today);
@@ -287,8 +273,8 @@ export function buildDataOps(csvServices: CsvServices) {
           staleDeals: { count: staleDeals.total, sample: staleDeals.items },
           pendingApprovals: await ports.pendingActions.countPending(),
           // Viewer-level feed: field values stay in the admin-only audit log (#44).
-          recentAgentEvents: agentEvents.items.map((e) => ({ ...e, meta: null })),
-          openDealValueByCurrency: valueByCurrency,
+          recentAgentEvents: agentEvents.map((e) => ({ ...e, meta: null })),
+          openDealValueByCurrency: await ports.deals.openValueByCurrency(),
         };
       },
     }),

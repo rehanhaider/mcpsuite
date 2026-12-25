@@ -748,6 +748,33 @@ describe("contact lists", () => {
   });
 });
 
+describe("home stats", () => {
+  it("sums every open deal per currency, past 500 deals", async () => {
+    const first = await ok(run(owner, "deal.create", { title: "Deal", amountMinor: 100, currency: "USD" }));
+    const create = (patch: Record<string, unknown>) =>
+      ports.deals.create({ title: "Deal", pipelineId: first.pipelineId, stageId: first.stageId, currency: "USD", ...patch });
+    for (let i = 0; i < 500; i++) await create({ amountMinor: 100 });
+    await create({ amountMinor: 250, currency: "EUR" });
+    await create({ amountMinor: null, currency: "GBP" });
+    const lost = await create({ amountMinor: 9_999 });
+    await ok(run(owner, "deal.markLost", { id: lost.id, reason: "budget" }));
+    const archived = await create({ amountMinor: 9_999 });
+    await ports.deals.setArchived(archived.id, true);
+
+    const home = await ok(run(owner, "stats.home"));
+    expect(home.openDealValueByCurrency).toEqual({ USD: 50_100, EUR: 250 });
+  });
+
+  it("lists the ten newest agent events", async () => {
+    for (let i = 0; i < 12; i++) await ok(run(agentCtx(), "company.create", { name: `Co ${i}` }));
+    await ok(run(owner, "company.create", { name: "By a human" }));
+    const home = await ok(run(owner, "stats.home"));
+    const audit = await ok(run(owner, "audit.list", { actorType: "agent", limit: 10 }));
+    expect(home.recentAgentEvents).toHaveLength(10);
+    expect(home.recentAgentEvents.map((e: any) => e.id)).toEqual(audit.items.map((e: any) => e.id));
+  });
+});
+
 describe("offerings", () => {
   it("create links offering; convert carries links; unknown offering is atomic", async () => {
     const offering = await ok(run(owner, "offering.create", { name: "Product X", type: "product" }));

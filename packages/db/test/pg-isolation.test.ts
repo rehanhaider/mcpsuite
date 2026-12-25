@@ -561,6 +561,7 @@ describe.runIf(enabled)("postgres workspace isolation (crm_app under forced RLS)
     expect((await portsA.pipelines.list()).map((p) => p.name).sort()).toEqual(["Alpha Outreach", "Alpha Sales"]);
     expect(await portsA.engagements.countByStage(B.engagementPipelineId)).toEqual([]);
     expect(await portsA.deals.stageStats(B.dealPipelineId)).toEqual([]);
+    expect(await portsA.deals.openValueByCurrency()).toEqual({ USD: 500_000 });
     expect((await portsA.audit.list({ limit: 100, offset: 0 })).items.every((e) => e.summary.startsWith("Alpha"))).toBe(true);
     expect((await portsA.pendingActions.list()).map((p) => p.id)).toEqual([A.pendingId]);
     expect((await portsA.tags.list()).map((x) => x.name)).toEqual(["Alpha-hot"]);
@@ -791,6 +792,11 @@ describe.runIf(enabled)("postgres workspace isolation (crm_app under forced RLS)
     const audit = await portsA.audit.list({ operation: "company.", limit: 10, offset: 0 });
     expect(audit.total).toBeGreaterThan(0);
     expect(audit.items.every((e) => e.operation.startsWith("company."))).toBe(true);
+
+    const recent = await portsA.audit.recent({ actorType: "human", limit: 1 });
+    const listed = await portsA.audit.list({ actorType: "human", limit: 1, offset: 0 });
+    expect(recent).toHaveLength(1);
+    expect(recent).toEqual(listed.items);
   });
 
   it("pending actions: guarded transitions preserve terminal status and approval results", async () => {
