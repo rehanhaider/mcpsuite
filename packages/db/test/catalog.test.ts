@@ -3,7 +3,7 @@
  * operations, authorization, approval gating, optimistic concurrency,
  * denormalizations, and the audit trail.
  */
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import {
@@ -236,6 +236,19 @@ describe("audit before/after values (#44)", () => {
     });
   });
 });
+
+/** The query plans of every SELECT on `table` that `fn` runs. */
+async function plansFor(table: string, fn: () => Promise<unknown>): Promise<string[]> {
+  const spy = vi.spyOn(db.$client, "prepare");
+  await fn();
+  const queries = [...new Set(spy.mock.calls.map(([source]) => source))].filter((source) => source.includes(`from "${table}"`));
+  spy.mockRestore();
+  return queries.map((source) =>
+    (db.$client.prepare(`EXPLAIN QUERY PLAN ${source}`).all(...(source.match(/\?/g) ?? []).map(() => null)) as Array<{ detail: string }>)
+      .map((row) => row.detail)
+      .join("; "),
+  );
+}
 
 describe("bootstrap", () => {
   it("seeds workspace, pending owner and default pipelines", async () => {
@@ -483,6 +496,25 @@ describe("deals", () => {
     const detail = await ok(run(owner, "deal.get", { id: deal.id }));
     expect(detail.stakeholders).toHaveLength(1);
     expect(detail.stakeholders[0].person.name).toBe("Buyer Bob");
+  });
+});
+
+describe("lists for one record", () => {
+  const page = { limit: 10, offset: 0 };
+  const sorted = { includeArchived: false, sort: "updatedAt", dir: "desc", ...page } as const;
+
+  it.each([
+    ["activities", "activities_company_ix", () => ports.activities.list({ companyId: "x", ...page })],
+    ["activities", "activities_person_ix", () => ports.activities.list({ personId: "x", ...page })],
+    ["activities", "activities_engagement_ix", () => ports.activities.list({ engagementId: "x", ...page })],
+    ["activities", "activities_deal_ix", () => ports.activities.list({ dealId: "x", ...page })],
+    ["engagements", "engagements_company_ix", () => ports.engagements.list({ companyId: "x", ...sorted })],
+    ["engagements", "engagements_person_ix", () => ports.engagements.list({ personId: "x", ...sorted })],
+    ["deals", "deals_company_ix", () => ports.deals.list({ companyId: "x", ...sorted })],
+  ])("%s read through %s, not the whole workspace", async (table, index, list) => {
+    const plans = await plansFor(table, list);
+    expect(plans).toHaveLength(2); // the count and the page
+    for (const plan of plans) expect(plan).toContain(index);
   });
 });
 

@@ -375,6 +375,14 @@ export function createPorts(db: Db, workspaceId: string): Ports {
   const listCondition = (entityType: ListableType, entityIdCol: SQL, listId: string): SQL =>
     sql`EXISTS (SELECT 1 FROM list_members lm WHERE lm.entity_type = ${entityType} AND lm.entity_id = ${entityIdCol} AND lm.list_id = ${listId})`;
 
+  /**
+   * The workspace filter for a list that is also narrowed to one record. The
+   * unary + keeps SQLite from choosing a workspace-wide index for it: without
+   * planner statistics SQLite prefers those over the record's own index and
+   * reads every row in the workspace to find a handful.
+   */
+  const inWorkspaceByRecord = (workspaceId: SQLWrapper): SQL => sql`+${workspaceId} = ${ws}`;
+
   const likeAll = (q: string, cols: SQL[]): SQL => {
     const pattern = `%${q.trim().toLowerCase()}%`;
     const conds = cols.map((c) => sql`lower(coalesce(${c}, '')) LIKE ${pattern}`);
@@ -1122,7 +1130,11 @@ export function createPorts(db: Db, workspaceId: string): Ports {
 
   const engagementsPort: Ports["engagements"] = {
     async list(filter: EngagementFilter) {
-      const conds: SQL[] = [eq(t.engagements.workspaceId, ws) as unknown as SQL];
+      const conds: SQL[] = [
+        filter.companyId || filter.personId
+          ? inWorkspaceByRecord(t.engagements.workspaceId)
+          : (eq(t.engagements.workspaceId, ws) as unknown as SQL),
+      ];
       if (!filter.includeArchived) conds.push(isNull(t.engagements.archivedAt) as unknown as SQL);
       if (filter.pipelineId) conds.push(eq(t.engagements.pipelineId, filter.pipelineId) as unknown as SQL);
       if (filter.stageId) conds.push(eq(t.engagements.stageId, filter.stageId) as unknown as SQL);
@@ -1286,7 +1298,9 @@ export function createPorts(db: Db, workspaceId: string): Ports {
 
   const dealsPort: Ports["deals"] = {
     async list(filter: DealFilter) {
-      const conds: SQL[] = [eq(t.deals.workspaceId, ws) as unknown as SQL];
+      const conds: SQL[] = [
+        filter.companyId ? inWorkspaceByRecord(t.deals.workspaceId) : (eq(t.deals.workspaceId, ws) as unknown as SQL),
+      ];
       if (!filter.includeArchived) conds.push(isNull(t.deals.archivedAt) as unknown as SQL);
       if (filter.pipelineId) conds.push(eq(t.deals.pipelineId, filter.pipelineId) as unknown as SQL);
       if (filter.stageId) conds.push(eq(t.deals.stageId, filter.stageId) as unknown as SQL);
@@ -1711,7 +1725,11 @@ export function createPorts(db: Db, workspaceId: string): Ports {
 
   const activitiesPort: Ports["activities"] = {
     async list(filter: ActivityFilter) {
-      const conds: SQL[] = [eq(t.activities.workspaceId, ws) as unknown as SQL];
+      const conds: SQL[] = [
+        filter.companyId || filter.personId || filter.engagementId || filter.dealId
+          ? inWorkspaceByRecord(t.activities.workspaceId)
+          : (eq(t.activities.workspaceId, ws) as unknown as SQL),
+      ];
       const kinds = filter.kinds ?? (filter.kind ? [filter.kind] : null);
       if (kinds?.length) conds.push(inArray(t.activities.kind, kinds) as unknown as SQL);
       if (filter.companyId) conds.push(eq(t.activities.companyId, filter.companyId) as unknown as SQL);
