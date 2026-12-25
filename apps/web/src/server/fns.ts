@@ -18,6 +18,7 @@ import { z } from "zod";
 import { internalErrorPayload, operationsForRole } from "@mcpsuite/core";
 import { getRuntimeAsync, workspaceLockedResult, WORKSPACE_LOCKED_MESSAGE } from "@mcpsuite/db";
 import { LOGIN_ERROR_MESSAGES, performPasswordLogin } from "./auth-issuer.ts";
+import { answerOnce } from "./replay.ts";
 import { currentSession, requireContext, setSessionCookie, revokeSession } from "./session.ts";
 
 /**
@@ -28,19 +29,27 @@ import { currentSession, requireContext, setSessionCookie, revokeSession } from 
  * Gates: a locked workspace refuses every catalog operation here; the
  * forced-password-change gate lives inside runtime.run itself so it covers
  * every surface (web, /api/ops, MCP) with the same typed error.
+ *
+ * `requestId` names one `callOp` call, so a write the browser sends twice
+ * runs once (see replay.ts). Pages loaded before an update send none.
  */
 export const op = createServerFn({ method: "POST" })
-  .validator(z.object({ name: z.string().min(1), input: z.unknown().optional() }))
+  .validator(z.object({ name: z.string().min(1), input: z.unknown().optional(), requestId: z.string().max(64).optional() }))
   .handler(async ({ data }): Promise<string> => {
     const { ctx, runtime } = await requireContext();
-    try {
-      if ((await runtime.identity.workspaceAccess(ctx.workspaceId)).mode === "locked") {
-        return JSON.stringify(workspaceLockedResult());
+    const run = async () => {
+      try {
+        if ((await runtime.identity.workspaceAccess(ctx.workspaceId)).mode === "locked") {
+          return JSON.stringify(workspaceLockedResult());
+        }
+        return JSON.stringify(await runtime.run(ctx, data.name, data.input ?? {}));
+      } catch (e) {
+        return JSON.stringify({ status: "error", error: internalErrorPayload(e, `op ${data.name}`) });
       }
-      return JSON.stringify(await runtime.run(ctx, data.name, data.input ?? {}));
-    } catch (e) {
-      return JSON.stringify({ status: "error", error: internalErrorPayload(e, `op ${data.name}`) });
-    }
+    };
+    // Running a read twice does no harm, and its reply can be large.
+    if (!data.requestId || runtime.catalog.get(data.name)?.scope === "read") return run();
+    return answerOnce(`${ctx.workspaceId}:${ctx.userId}:${data.requestId}`, run);
   });
 
 export const whoami = createServerFn({ method: "GET" }).handler(async () => {

@@ -22,7 +22,9 @@ export class OpFailure extends Error {
 }
 
 export async function callOp<T = unknown>(name: string, input: unknown = {}): Promise<T> {
-  const result = JSON.parse(await op({ data: { name, input } })) as OpResult;
+  // Not randomUUID: browsers offer it only over HTTPS and on localhost.
+  const requestId = Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(36)).join("-");
+  const result = JSON.parse(await op({ data: { name, input, requestId } })) as OpResult;
   if (result.status === "ok") return result.data as T;
   if (result.status === "pending_approval") {
     // Humans run ops directly; this only happens for exotic role setups.
