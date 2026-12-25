@@ -1,7 +1,7 @@
 /** Bulk actions — risky category "bulk": direct for humans, gated for agents. */
 import { z } from "zod";
 import { OpError } from "../errors.ts";
-import { TAGGABLE_TYPES, zId } from "../domain.ts";
+import { TAGGABLE_TYPES, dealStageChange, zId } from "../domain.ts";
 import { actorStamp } from "../context.ts";
 import { nowIso } from "../ids.ts";
 import { defineOperation, type OpCtx } from "./define.ts";
@@ -79,8 +79,12 @@ export const bulkOps = [
           } else {
             const d = await op.ports.deals.get(id);
             if (!d || d.pipelineId !== stage.pipelineId) continue;
-            await op.ports.deals.update(id, { stageId });
-            if (d.stageId !== stageId) {
+            // A deal already in this stage keeps its closing date and probability,
+            // unless its status never followed it here.
+            const closes = stage.outcome === "won" || stage.outcome === "lost";
+            const settled = d.stageId === stageId && (!closes || d.status === stage.outcome);
+            await op.ports.deals.update(id, settled ? { stageId } : dealStageChange(d, stage, nowIso()));
+            if (!settled) {
               const from = await op.ports.pipelines.getStage(d.stageId);
               await logDealStageChange(op, d, stage.name, from?.name);
               await op.ports.deals.update(id, { lastActivityAt: nowIso() });
