@@ -15,6 +15,7 @@ if [ ! -f apps/web/dist/server/server.js ]; then
   mise exec -- pnpm -s build
 fi
 cd apps/web
-# Same flags as the `start` script in apps/web/package.json.
-exec mise exec -- node_modules/.bin/srvx serve --prod --dir . \
+# Same flags as the `start` script in apps/web/package.json. Names node itself:
+# the srvx wrapper in .bin would take whichever node comes first on PATH.
+exec mise exec -- node node_modules/srvx/bin/srvx.mjs serve --prod --dir . \
   --entry dist/server/server.js --static dist/client --port 2222
