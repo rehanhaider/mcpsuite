@@ -10,6 +10,7 @@
  *
  * Without PG_TESTS the PostgreSQL half self-skips; the SQLite half always runs.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
@@ -44,6 +45,8 @@ interface Harness {
   workspaceId: string;
   /** Lock the workspace the way hosting control does. */
   lockWorkspace: () => void | Promise<void>;
+  /** Overwrite an MCP key's stored last-used time. */
+  setMcpLastUsed: (clientId: string, iso: string) => void | Promise<void>;
   /** Run a catalog query as the runtime role (PostgreSQL only). */
   catalogQuery: ((text: string) => Promise<Array<Record<string, unknown>>>) | null;
   /** SQLite only: the database file, for a second (other-process) connection. */
@@ -79,6 +82,9 @@ async function sqliteHarness(): Promise<Harness> {
            VALUES (?, 'locked', 1, ?, ?) ON CONFLICT(workspace_id) DO UPDATE SET access_mode = 'locked'`,
         )
         .run(workspaceId, now, now);
+    },
+    setMcpLastUsed: (clientId, iso) => {
+      db.$client.prepare("UPDATE mcp_clients SET last_used_at = ? WHERE id = ?").run(iso, clientId);
     },
     catalogQuery: null,
     sqliteFile: join(dir, "contract.db"),
@@ -136,6 +142,9 @@ async function pgHarness(): Promise<Harness> {
          ON CONFLICT (workspace_id) DO UPDATE SET access_mode = 'locked'`,
         [workspaceId],
       );
+    },
+    setMcpLastUsed: async (clientId, iso) => {
+      await admin.pool.query("UPDATE crm.mcp_clients SET last_used_at = $1 WHERE id = $2", [iso, clientId]);
     },
     catalogQuery: async (text) => (await app.pool.query(text)).rows,
     sqliteFile: null,
@@ -579,6 +588,76 @@ for (const adapter of ADAPTERS) {
         await ports.mcpClients.revoke(client2.id);
         expect(await identity.resolveMcpToken(token2)).toBeNull();
       });
+
+      const mcpKey = async (tag: string) => {
+        const creator = await activeUser(tag);
+        const token = `mcpsuite_contract_${tag}_${seq}`;
+        const { id } = await ports.mcpClients.create({
+          name: tag,
+          tokenHash: sha256Hex(token),
+          tokenPrefix: token.slice(0, 12),
+          scopes: ["read"],
+          trust: "review_risky_actions",
+          createdByUserId: creator.id,
+        });
+        const lastUsedAt = async () => (await ports.mcpClients.get(id))!.lastUsedAt;
+        return { id, token, creator, lastUsedAt };
+      };
+      const ago = (ms: number): string => new Date(Date.now() - ms).toISOString();
+
+      it("refresh the last-used time only once it is over a minute old", async () => {
+        const key = await mcpKey("mcp-touch");
+        expect(await key.lastUsedAt()).toBeNull();
+        await identity.resolveMcpToken(key.token);
+        expect(await key.lastUsedAt()).not.toBeNull();
+
+        const recent = ago(30_000);
+        await h.setMcpLastUsed(key.id, recent);
+        const parallel = await Promise.all(Array.from({ length: 20 }, () => identity.resolveMcpToken(key.token)));
+        expect(parallel.every((client) => client?.clientId === key.id)).toBe(true);
+        expect(await key.lastUsedAt()).toBe(recent);
+
+        const old = ago(61_000);
+        await h.setMcpLastUsed(key.id, old);
+        await identity.resolveMcpToken(key.token);
+        expect((await key.lastUsedAt())! > old).toBe(true);
+
+        // Authority is still read on every call while the time is fresh.
+        await ports.users.update(key.creator.id, { role: "viewer" });
+        expect((await identity.resolveMcpToken(key.token))!.role).toBe("viewer");
+        await ports.mcpClients.revoke(key.id);
+        expect(await identity.resolveMcpToken(key.token)).toBeNull();
+      });
+
+      if (adapter.name === "sqlite") {
+        it("resolve while another process holds the write lock, and record the use later", async () => {
+          const key = await mcpKey("mcp-busy");
+          const other = new Database(h.sqliteFile!);
+          try {
+            other.exec("BEGIN IMMEDIATE");
+            // Never used: the due write is skipped, not waited for or thrown.
+            expect((await identity.resolveMcpToken(key.token))!.clientId).toBe(key.id);
+            expect(await key.lastUsedAt()).toBeNull();
+            other.exec("COMMIT");
+          } finally {
+            other.close();
+          }
+          await identity.resolveMcpToken(key.token);
+          expect(await key.lastUsedAt()).not.toBeNull();
+        });
+      } else {
+        it("resolve without waiting for a transaction that holds the key's row", async () => {
+          const key = await mcpKey("mcp-row-lock");
+          await identity.resolveMcpToken(key.token);
+          // Runs outside the transaction's call chain, so on its own connection.
+          const outside = AsyncLocalStorage.snapshot();
+          await ports.tx(async () => {
+            await ports.mcpClients.update(key.id, { name: "Renaming" });
+            const resolved = await outside(() => identity.resolveMcpToken(key.token));
+            expect(resolved!.name).toBe("mcp-row-lock");
+          });
+        });
+      }
     });
 
     // ── request gates ───────────────────────────────────────────────────────
