@@ -91,8 +91,8 @@ Change visibility → Public. One-time.
 ## CI
 
 `ci.yml`: PRs and pushes to `main` run two jobs. `check` runs install → build →
-typecheck. `postgres` runs install → build → every test, against SQLite and a
-PostgreSQL service, and fails if any test is skipped. Both use plain
+typecheck. `postgres` runs install → build → test, covering the SQLite and
+PostgreSQL suites, and fails if any test is skipped. Both use plain
 `actions/setup-node` + corepack pnpm 10 (no mise). Build precedes typecheck
 because `apps/web/src/routeTree.gen.ts` is generated and
 gitignored. No secrets are used, so fork PRs are safe.

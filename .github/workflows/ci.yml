@@ -1,5 +1,5 @@
 # Lightweight PR/main gate: `check` builds and typechecks, `postgres` builds and
-# runs every test on both databases, so no test runs twice. No secrets, no
+# runs the SQLite and PostgreSQL suites, so no test runs twice. No secrets, no
 # publishing — safe on fork PRs (read-only token). Releases live in release.yml.
 name: CI
 
