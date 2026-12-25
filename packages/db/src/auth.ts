@@ -30,6 +30,13 @@ import { invalidateRefreshToken } from "./openauth.ts";
 /** Session lifetime, shared by every adapter. */
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
+/**
+ * How old an MCP key's last-used time gets before a call refreshes it, shared
+ * by every adapter. Refreshing it on every call would make each agent read a
+ * database write.
+ */
+export const MCP_LAST_USED_REFRESH_MS = 60 * 1000;
+
 export interface SessionUser {
   user: User;
   workspaceId: string;
@@ -230,6 +237,24 @@ export interface ResolvedMcpClient {
 }
 
 /**
+ * Best effort: while another process holds the file's write lock (a CSV
+ * import), skip the update instead of blocking this process through
+ * busy_timeout. The stored time stays old, so the next call tries again.
+ */
+function touchMcpClient(db: Db, clientId: string): void {
+  const sqlite = db.$client;
+  const busyTimeout = Number(sqlite.pragma("busy_timeout", { simple: true }));
+  sqlite.pragma("busy_timeout = 0");
+  try {
+    db.update(t.mcpClients).set({ lastUsedAt: nowIso() }).where(eq(t.mcpClients.id, clientId)).run();
+  } catch (e) {
+    if ((e as { code?: unknown }).code !== "SQLITE_BUSY") throw e;
+  } finally {
+    sqlite.pragma(`busy_timeout = ${busyTimeout}`);
+  }
+}
+
+/**
  * An agent's authority mirrors the user who created it, evaluated at request
  * time: role = creator's current role, scopes = stored ∩ grantable(role).
  * A revoked key, or a creator who was deleted, disabled, still pending, or
@@ -247,7 +272,8 @@ export function resolveMcpToken(db: Db, bearerToken: string | null | undefined):
     .where(and(eq(t.memberships.userId, creator.id), eq(t.memberships.workspaceId, row.workspaceId)))
     .get();
   if (!membership) return null;
-  db.update(t.mcpClients).set({ lastUsedAt: nowIso() }).where(eq(t.mcpClients.id, row.id)).run();
+  const refreshBefore = new Date(Date.now() - MCP_LAST_USED_REFRESH_MS).toISOString();
+  if (!row.lastUsedAt || row.lastUsedAt < refreshBefore) touchMcpClient(db, row.id);
   const role = membership.role as Role;
   let scopes: McpScope[] = [];
   try {

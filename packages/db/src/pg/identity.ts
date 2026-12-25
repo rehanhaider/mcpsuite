@@ -31,7 +31,13 @@
 import { createHash, randomBytes } from "node:crypto";
 import { sql, type SQL } from "drizzle-orm";
 import { clampScopes, newId, OpError, type McpScope, type Role, type TrustProfile, type UserStatus } from "@mcpsuite/core";
-import { SESSION_TTL_MS, type ResolvedMcpClient, type SessionUser, type UnprovisionedSession } from "../auth.ts";
+import {
+  MCP_LAST_USED_REFRESH_MS,
+  SESSION_TTL_MS,
+  type ResolvedMcpClient,
+  type SessionUser,
+  type UnprovisionedSession,
+} from "../auth.ts";
 import {
   AUTH_CODE_ISSUE_MAX,
   AUTH_CODE_ISSUE_WINDOW_MS,
@@ -587,7 +593,12 @@ export function createPgIdentity(db: PgDb, options: { hooks?: IdentityTestHooks 
         await bindAmbientWorkspace(db, key.workspace_id);
         const [client] = await rows<{ name: string }>(
           x,
-          sql`UPDATE crm.mcp_clients SET last_used_at = now() WHERE id = ${key.client_id}::uuid RETURNING name`,
+          sql`WITH touched AS (
+                UPDATE crm.mcp_clients SET last_used_at = now()
+                WHERE id = ${key.client_id}::uuid
+                  AND (last_used_at IS NULL OR last_used_at < now() - ${MCP_LAST_USED_REFRESH_MS} * interval '1 millisecond')
+              )
+              SELECT name FROM crm.mcp_clients WHERE id = ${key.client_id}::uuid`,
         );
         if (!client) return null;
         const role = key.role as Role;
