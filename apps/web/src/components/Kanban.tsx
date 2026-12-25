@@ -43,7 +43,8 @@ export function Kanban(props: {
               const id = e.dataTransfer.getData("text/plain") || dragId;
               setOverStage(null);
               setDragId(null);
-              if (id) props.onMove?.(id, stage.id);
+              // Dropping a card on its own column is not a move.
+              if (props.cards.some((c) => c.id === id && c.stageId !== stage.id)) props.onMove?.(id!, stage.id);
             }}
           >
             <div className="flex items-center gap-2 px-3 py-2.5">

@@ -85,6 +85,11 @@ export function invalidateAfter(queryClient: QueryClient, opName: string): void 
   });
 }
 
+export function toastFailure(error: Error): void {
+  const reference = error instanceof OpFailure && error.reference ? ` (ref ${error.reference})` : "";
+  toast.error(`${error.message}${reference}`, { duration: 6000 });
+}
+
 /** Standard mutation hook: runs an operation, invalidates, toasts errors. */
 export function useOp<TInput = Record<string, unknown>, TOut = unknown>(
   name: string,
@@ -99,10 +104,7 @@ export function useOp<TInput = Record<string, unknown>, TOut = unknown>(
       opts.onSuccess?.(data);
     },
     onError: (error) => {
-      if (!opts.silent) {
-        const reference = error instanceof OpFailure && error.reference ? ` (ref ${error.reference})` : "";
-        toast.error(`${error.message}${reference}`, { duration: 6000 });
-      }
+      if (!opts.silent) toastFailure(error);
     },
   });
 }

@@ -444,6 +444,17 @@ export interface Deal {
   lastActivityAt: string | null;
 }
 
+/** The fields a move to `stage` changes on a deal. The boards also use it to show a move before it is saved. */
+export function dealStageChange(
+  deal: Pick<Deal, "status" | "probability">,
+  stage: Pick<Stage, "id" | "probability" | "outcome">,
+  at: string,
+): Partial<Deal> & Pick<Deal, "stageId"> {
+  const change = { stageId: stage.id, probability: stage.probability ?? deal.probability };
+  if (stage.outcome === "won" || stage.outcome === "lost") return { ...change, status: stage.outcome, closedAt: at };
+  return deal.status === "open" ? change : { ...change, status: "open", closedAt: null };
+}
+
 export const zDealCreate = z.object({
   title: z.string().min(1).max(300),
   companyId: zId.nullish(),
