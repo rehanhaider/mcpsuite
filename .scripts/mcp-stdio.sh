@@ -17,6 +17,7 @@ if [ -z "${MCPSUITE_API_KEY:-}" ] && [ -f data/mcp.env ]; then
   . data/mcp.env
   set +a
 fi
-export PATH="$HOME/.local/bin:$PATH"
+# Last, so a node kept there cannot replace the one mise selects.
+export PATH="$PATH:$HOME/.local/bin"
 cd apps/mcp
 exec mise exec -- node --import tsx src/stdio.ts

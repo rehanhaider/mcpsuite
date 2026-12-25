@@ -8,7 +8,8 @@
 # stay in memory for as long as the server does.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export PATH="$HOME/.local/bin:$PATH"
+# Last, so a node kept there cannot replace the one mise selects.
+export PATH="$PATH:$HOME/.local/bin"
 if [ ! -f apps/web/dist/server/server.js ]; then
   echo "[mcpsuite-web] no production build found — building..."
   mise exec -- pnpm -s build

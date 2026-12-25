@@ -7,5 +7,6 @@
 # stay in memory for as long as the server does.
 set -euo pipefail
 cd "$(dirname "$0")/../apps/mcp"
-export PATH="$HOME/.local/bin:$PATH"
+# Last, so a node kept there cannot replace the one mise selects.
+export PATH="$PATH:$HOME/.local/bin"
 exec mise exec -- node --import tsx src/http.ts
