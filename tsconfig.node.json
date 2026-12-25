@@ -1,0 +1,11 @@
+{
+  // One program for every Node package, used by the root `typecheck` script.
+  // They share compiler options, so the source and library types they have in
+  // common are checked once instead of once per dependent package.
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "incremental": true,
+    "tsBuildInfoFile": "./node_modules/.cache/typecheck/node.tsbuildinfo"
+  },
+  "include": ["packages/*/src/**/*.ts", "packages/*/test/**/*.ts", "apps/mcp/src/**/*.ts"]
+}
