@@ -20,7 +20,7 @@ import { initSchema, type Db } from "../src/connection.ts";
 import * as schema from "../src/schema.ts";
 import { createPorts } from "../src/repositories.ts";
 import { bootstrap } from "../src/bootstrap.ts";
-import { authServices, csvServices } from "../src/services.ts";
+import { csvServices } from "../src/services.ts";
 
 let dir: string;
 let db: Db;
@@ -49,7 +49,7 @@ beforeEach(() => {
   const boot = bootstrap(db, { ownerEmail: "test@local", ownerName: "Test" });
   // Match catalog tests by simulating completed owner setup and activation.
   sqlite.prepare("UPDATE users SET status = 'active' WHERE id = ?").run(boot.ownerUserId);
-  catalog = buildCatalog({ auth: authServices, csv: csvServices });
+  catalog = buildCatalog({ csv: csvServices });
   ports = createPorts(db, boot.workspaceId);
   owner = { ...systemContext(boot.workspaceId), actorType: "human", userId: boot.ownerUserId, surface: "web" };
 });

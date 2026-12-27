@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { expect } from "vitest";
 import {
   newId, PENDING_LIST_VALUE_MAX_BYTES, systemContext,
@@ -37,7 +38,7 @@ export async function seed(ports: Ports, label: "Alpha" | "Beta") {
   await ports.customFields.setValue(field.id, "company", company.id, `${label} value`);
   const task = await ports.activities.create({ kind: "task", title: `${label} task`, companyId: company.id, personId: person.id, engagementId: engagement.id, dealId: deal.id, assigneeUserId: user.id, dueAt: "2020-01-01" }, actor(user.id));
   const view = await ports.savedViews.create({ name: `${label} view`, entityType: "company", filters: {}, visibility: "shared", ownerUserId: user.id });
-  const client = await ports.mcpClients.create({ name: `${label} client`, tokenHash: newId(), tokenPrefix: "test", scopes: ["read", "write", "approvals"], trust: "review_risky_actions", createdByUserId: user.id });
+  const client = await ports.mcpClients.create({ name: `${label} client`, tokenHash: newId(), scopes: ["read", "write", "approvals"], trust: "review_risky_actions", createdByUserId: user.id });
   const pending = await ports.pendingActions.create({ operation: "company.delete", input: { id: company.id }, preview: null, riskCategory: "destructive", actor: actor(user.id), expiresAt: "2099-01-01T00:00:00.000Z" });
   await ports.audit.record({ operation: "company.create", entityType: "company", entityId: company.id, summary: `${label} audit` }, actor(user.id));
   if (label === "Beta") {
@@ -405,7 +406,18 @@ export const isolationCases = {
   "user.delete": primary("user"),
   "user.transferOwnership": relations(() => ({}), { toUserId: "user" }),
   "mcpClient.list": read(),
-  "mcpClient.create": create({ name: "Alpha new client" }),
+  "mcpClient.create": {
+    check: async (ctx, name) => {
+      const before = await ctx.snapshotB();
+      const input = { name: "Alpha new client", scopes: ["read", "write"] };
+      expect(await ctx.run(name, input)).toMatchObject({ status: "error", error: { code: "forbidden" } });
+      const mcpGrantHash = randomBytes(32).toString("hex");
+      const { client } = ok(await ctx.run(name, input, { ...ctx.owner, mcpGrantHash }));
+      noVictimData(client, ctx.B);
+      expect(await ctx.ports.mcpClients.getByTokenHash(mcpGrantHash)).toMatchObject({ id: client.id, workspaceId: ctx.owner.workspaceId });
+      expect(await ctx.snapshotB()).toBe(before);
+    },
+  },
   "mcpClient.update": primary("client", { name: "Alpha edited" }),
   "mcpClient.revoke": primary("client"),
   "audit.list": { ...read(), ...relations(() => ({}), { entityId: "company" }) },

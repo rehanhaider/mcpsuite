@@ -1,7 +1,7 @@
 /**
  * The hosting control API: a standalone node:http service for the PRIVATE
  * network address. It is never routed from the public domain, accepts no
- * human sessions and no MCP keys — only dedicated hosting-control service
+ * human sessions and no MCP OAuth tokens — only dedicated hosting-control service
  * keys, verified timing-safe. There is no keyless mode (health excepted, so
  * a load balancer can probe readiness without a secret).
  *

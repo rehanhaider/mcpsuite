@@ -5,12 +5,10 @@ import { zAuditFilter, zId, zWorkspaceUpdate } from "../domain.ts";
 import {
   MCP_SCOPES,
   ROLES,
-  TRUST_PROFILES,
   grantableScopes,
   roleAtLeast,
   type McpScope,
   type Role,
-  type TrustProfile,
 } from "../policy.ts";
 import { defineOperation, type OpCtx } from "./define.ts";
 import { audit, definedOnly, fieldChanges, found } from "./helpers.ts";
@@ -43,20 +41,12 @@ function assertCanManageClient(op: OpCtx, client: McpClient): void {
   }
 }
 
-export interface AuthServices {
-  /**
-   * Legacy password helpers. User creation and password recovery now flow
-   * through single-use setup/reset codes (`ports.credentials.issueCode`), so
-   * catalog operations no longer consume these; they remain optional for
-   * bootstrap-side callers (first-run owner provisioning).
-   */
-  hashPassword?(password: string): string;
-  generatePassword?(): string;
-  /** Returns { token, hash, prefix } for a new MCP API key. */
-  generateMcpToken(): { token: string; hash: string; prefix: string };
-}
+/** The most an OAuth consent can grant an agent (docs/auth-api.md). */
+const OAUTH_SCOPES = ["read", "write"] as const satisfies readonly McpScope[];
+const OAUTH_TRUST = "review_risky_actions";
+const GRANT_HASH = /^[0-9a-f]{64}$/;
 
-export function buildAdminOps(auth: AuthServices) {
+export function buildAdminOps() {
   return [
     defineOperation({
       name: "workspace.get",
@@ -338,26 +328,29 @@ export function buildAdminOps(auth: AuthServices) {
       name: "mcpClient.create",
       title: "Create MCP client",
       description:
-        "Create an MCP agent client and return its API key ONCE. The agent acts on behalf of you: scopes are capped by your role and its authority always mirrors your current permissions. Trust: review_risky_actions | trusted_agent | fully_authorized_agent.",
+        "Internal: create the agent for an approved OAuth consent. The agent acts on behalf of the consenting user, holds read and write at most, and always waits for review of risky actions.",
       input: z.object({
         name: z.string().min(1).max(120),
-        scopes: z.array(z.enum(MCP_SCOPES)).min(1).default(["read", "write"]),
-        trust: z.enum(TRUST_PROFILES).default("review_risky_actions"),
+        scopes: z.array(z.enum(OAUTH_SCOPES)).min(1).default(["read", "write"]),
+        trust: z.literal(OAUTH_TRUST).default(OAUTH_TRUST),
       }),
       minRole: "member",
       scope: "admin",
-      risk: "admin",
+      // No risk category: the handler refuses every agent outright, so an agent
+      // must not be able to file an approval request that can never succeed.
+      mcpExpose: false,
       handler: async (op, input) => {
-        if (!op.ctx.userId) throw OpError.validation("An agent client must belong to a user");
-        assertGrantableScopes(input.scopes, op.ctx.role);
-        const { token, hash, prefix } = auth.generateMcpToken();
+        const { actorType, surface, userId, role, mcpGrantHash } = op.ctx;
+        if (actorType !== "human" || surface !== "web" || !userId || !mcpGrantHash || !GRANT_HASH.test(mcpGrantHash)) {
+          throw OpError.forbidden("Agents are only created when a signed-in user approves an OAuth connection");
+        }
+        assertGrantableScopes(input.scopes, role);
         const client = await op.ports.mcpClients.create({
           name: input.name,
-          tokenHash: hash,
-          tokenPrefix: prefix,
-          scopes: input.scopes as McpScope[],
-          trust: input.trust as TrustProfile,
-          createdByUserId: op.ctx.userId,
+          tokenHash: mcpGrantHash,
+          scopes: input.scopes,
+          trust: input.trust,
+          createdByUserId: userId,
         });
         await audit(op, {
           operation: "mcpClient.create",
@@ -365,19 +358,20 @@ export function buildAdminOps(auth: AuthServices) {
           entityId: client.id,
           summary: `Created MCP client "${input.name}" (${input.trust}; ${input.scopes.join(",")})`,
         });
-        return { client, token };
+        return { client };
       },
     }),
 
     defineOperation({
       name: "mcpClient.update",
       title: "Update MCP client",
-      description: "Rename a client or change its scopes/trust profile.",
+      description:
+        "Rename a client or narrow its scopes. Scopes can never be added back and trust stays review_risky_actions: more access needs a new OAuth consent.",
       input: z.object({
         id: zId,
         name: z.string().min(1).max(120).optional(),
         scopes: z.array(z.enum(MCP_SCOPES)).min(1).optional(),
-        trust: z.enum(TRUST_PROFILES).optional(),
+        trust: z.literal(OAUTH_TRUST).optional(),
       }),
       minRole: "member",
       scope: "admin",
@@ -389,6 +383,12 @@ export function buildAdminOps(auth: AuthServices) {
           const creator = client.createdByUserId ? await op.ports.users.get(client.createdByUserId) : null;
           if (!creator) throw OpError.validation("This client's owning user no longer exists — revoke it instead");
           assertGrantableScopes(patch.scopes, creator.role);
+          const added = patch.scopes.filter((s) => !client.scopes.includes(s));
+          if (added.length > 0) {
+            throw OpError.forbidden(
+              `Cannot add scope ${added.map((s) => `"${s}"`).join(", ")} to a connected agent — connect it again to approve more access`,
+            );
+          }
         }
         const updated = await op.ports.mcpClients.update(id, definedOnly(patch) as never);
         await audit(op, {
@@ -405,7 +405,7 @@ export function buildAdminOps(auth: AuthServices) {
     defineOperation({
       name: "mcpClient.revoke",
       title: "Revoke MCP client",
-      description: "Revoke an MCP client's API key immediately.",
+      description: "Revoke an MCP client immediately. Its OAuth access stops working at once.",
       input: z.object({ id: zId }),
       minRole: "member",
       scope: "admin",

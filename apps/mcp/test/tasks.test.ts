@@ -4,28 +4,33 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 import { actorStamp, runOperation, type OperationDef, type RequestContext } from "@mcpsuite/core";
-import { createRuntime, mcpContext, openDatabase, type Db, type Runtime } from "@mcpsuite/db";
+import { createRuntime, openDatabase, type Db, type Runtime } from "@mcpsuite/db";
 import { handleMcpRequest } from "../src/handler.ts";
+import { resolveAccessToken } from "../src/oauth.ts";
 import { WORKSPACE_LOCKED_RPC_CODE } from "../src/server.ts";
+import { oauthAccessToken } from "./oauth-flow.ts";
+
+const ORIGIN = "https://crm.example.test";
 
 type Rpc = Record<string, any>;
 let dir: string;
 let db: Db;
 let runtime: Runtime;
 let human: RequestContext;
-let key: string;
-let otherKey: string;
+let session: string;
+let token: string;
+let otherToken: string;
 let baseUrl: string | undefined;
 
 function rpc(method: string, params: Record<string, unknown> = {}, id = 1): Rpc {
   return { jsonrpc: "2.0", id, method, params };
 }
 
-async function send(body: Rpc, token = key): Promise<Rpc> {
-  const response = await handleMcpRequest(new Request("http://mcpsuite.test/mcp", {
+async function send(body: Rpc, bearer = token): Promise<Rpc> {
+  const response = await handleMcpRequest(new Request(`${ORIGIN}/mcp`, {
     method: "POST",
     headers: {
-      authorization: `Bearer ${token}`,
+      authorization: `Bearer ${bearer}`,
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
       "mcp-protocol-version": "2025-11-25",
@@ -61,11 +66,14 @@ async function pending(id: string): Promise<string> {
   return response.result.taskId as string;
 }
 
-async function createKey(name: string, scopes: RequestContext["scopes"]): Promise<string> {
-  const created = await runtime.run(human, "mcpClient.create", { name, scopes, trust: "review_risky_actions" });
-  expect(created.status).toBe("ok");
-  if (created.status !== "ok") throw new Error("mcpClient.create failed");
-  return (created.data as { token: string }).token;
+/** Connect another agent through the real OAuth flow, as the owner. */
+const connect = (scope?: string): Promise<string> => oauthAccessToken(runtime, session, ORIGIN, scope);
+
+/** The live context the server would act with for this bearer token. */
+async function contextOf(bearer: string): Promise<RequestContext> {
+  const ctx = await resolveAccessToken(new Request(`${ORIGIN}/mcp`), runtime, bearer);
+  if (!ctx) throw new Error("The access token does not authenticate");
+  return ctx;
 }
 
 function setAccess(mode: "active" | "locked"): void {
@@ -92,10 +100,11 @@ beforeEach(async () => {
     actorType: "human", userId: runtime.bootstrapResult.ownerUserId,
     clientId: null, role: "owner", scopes: [], trust: "fully_authorized_agent", surface: "web",
   };
-  key = await createKey("task-requester", ["read", "write"]);
-  otherKey = await createKey("different-client", ["read", "write"]);
   baseUrl = process.env.MCPSUITE_BASE_URL;
-  process.env.MCPSUITE_BASE_URL = "https://crm.example.test/";
+  process.env.MCPSUITE_BASE_URL = `${ORIGIN}/`;
+  session = (await runtime.identity.createSession(runtime.bootstrapResult.ownerUserId)).token;
+  token = await connect();
+  otherToken = await connect();
 });
 
 afterEach(() => {
@@ -171,9 +180,6 @@ describe("MCP approval tasks over HTTP", () => {
   it("gives the requesting agent a full export although the list leaves it out", async () => {
     const description = "Ünïcode notes ".repeat(300);
     expect((await runtime.run(human, "company.create", { name: "Exported company", description })).status).toBe("ok");
-    const approver = await createKey("approver", ["read", "approvals"]);
-    const callTool = async (name: string, args: object) =>
-      JSON.parse((await send(rpc("tools/call", { name, arguments: args }), approver)).result.content[0].text);
     const taskId = (await send(rpc("tools/call", {
       name: "export_csv", arguments: { entityType: "company" }, _meta: optIn(),
     }))).result.taskId as string;
@@ -184,47 +190,79 @@ describe("MCP approval tasks over HTTP", () => {
 
     const state = (await send(rpc("tasks/get", { taskId }))).result;
     expect(JSON.parse(state.result.content[0].text)).toEqual(exported);
-    const [row] = await callTool("pendingAction_list", { status: "approved" });
+    const listed = await runtime.run(human, "pendingAction.list", { status: "approved" });
+    if (listed.status !== "ok") throw new Error("list failed");
+    const [row] = listed.data as Rpc[];
     expect(row).toMatchObject({ id: taskId, input: { entityType: "company" }, inputOmittedBytes: null, result: null });
-    expect(row.resultOmittedBytes).toBe(Buffer.byteLength(JSON.stringify({ data: exported })));
-    expect((await callTool("pendingAction_get", { id: taskId })).result).toEqual({ data: exported });
+    expect(row!.resultOmittedBytes).toBe(Buffer.byteLength(JSON.stringify({ data: exported })));
+    expect(await runtime.run(human, "pendingAction.get", { id: taskId })).toMatchObject({
+      status: "ok", data: { result: { data: exported } },
+    });
   });
 
-  it("marks a failed approval via pendingAction_approve as a tool error and persists the failure record", async () => {
+  it("reports a failed human approval to the requester as a tool error and persists the failure record", async () => {
     const target = await company();
-    const requester = await runtime.identity.resolveMcpToken(key);
-    expect(requester).not.toBeNull();
     // Seed a stored request because customField.setValues is not approval-gated.
     const action = await runtime.portsFor(human.workspaceId).pendingActions.create({
       operation: "customField.setValues",
       input: { entityType: "company", entityId: target, values: { unknown: "Invalid" } },
-      preview: null, riskCategory: "config", actor: actorStamp(mcpContext(requester!)),
+      preview: null, riskCategory: "config", actor: actorStamp(await contextOf(token)),
       expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
     });
-    const approverKey = await createKey("approver", ["approvals"]);
-    const response = await send(rpc("tools/call", {
-      name: "pendingAction_approve", arguments: { id: action.id },
-    }), approverKey);
     const error = { code: "validation", message: 'No company custom field with key "unknown"' };
-    expect(response.result.isError).toBe(true);
-    expect(JSON.parse(response.result.content[0].text)).toEqual({ error });
+    expect(await runtime.run(human, "pendingAction.approve", { id: action.id })).toEqual({ status: "error", error });
     expect(await runtime.portsFor(human.workspaceId).pendingActions.get(action.id)).toMatchObject({
       id: action.id, status: "failed", result: { error },
     });
+    const state = (await send(rpc("tasks/get", { taskId: action.id }))).result;
+    expect(state).toMatchObject({ status: "completed", result: { isError: true } });
+    expect(JSON.parse(state.result.content[0].text)).toEqual({ error });
   });
 
-  it("leaves a successful approval via pendingAction_approve without a tool error", async () => {
+  it("returns the approved action and the operation's result to the approving human", async () => {
     const target = await company();
     const taskId = await pending(target);
-    const approverKey = await createKey("approver", ["approvals"]);
-    const response = await send(rpc("tools/call", {
-      name: "pendingAction_approve", arguments: { id: taskId },
-    }), approverKey);
-    expect(response.result.isError).toBeUndefined();
-    expect(JSON.parse(response.result.content[0].text)).toMatchObject({
-      pendingAction: { id: taskId, status: "approved" }, result: { deleted: target },
+    expect(await runtime.run(human, "pendingAction.approve", { id: taskId })).toMatchObject({
+      status: "ok", data: { pendingAction: { id: taskId, status: "approved" }, result: { deleted: target } },
     });
     expect(await runtime.portsFor(human.workspaceId).companies.get(target)).toBeNull();
+  });
+
+  it("never lets an OAuth agent review approvals or run admin operations, even if its client is widened", async () => {
+    for (const scope of ["approvals", "admin", "read write approvals"]) {
+      await expect(connect(scope)).rejects.toThrow("scope is not available");
+    }
+    const target = await company();
+    const taskId = await pending(target);
+    const refused = async (bearer: string) => {
+      for (const [name, args] of [
+        ["pendingAction_approve", { id: taskId }],
+        ["pendingAction_reject", { id: taskId }],
+        ["pendingAction_list", {}],
+        ["pendingAction_get", { id: taskId }],
+        ["mcpClient_list", {}],
+        ["workspace_update", { name: "Unapproved name" }],
+      ] as const) {
+        const { result } = await send(rpc("tools/call", { name, arguments: args, _meta: optIn() }), bearer);
+        expect(result.isError, name).toBe(true);
+        expect(JSON.parse(result.content[0].text).error.code, name).toBe("forbidden");
+      }
+    };
+    await refused(token);
+    await refused(otherToken);
+
+    const { clientId } = await contextOf(token);
+    for (const patch of [{ scopes: ["read", "write", "admin", "approvals"] }, { trust: "fully_authorized_agent" }]) {
+      expect((await runtime.run(human, "mcpClient.update", { id: clientId, ...patch })).status).toBe("error");
+    }
+    // Even a stored client that somehow holds more gives the token nothing extra.
+    db.$client.prepare("UPDATE mcp_clients SET scopes = ?, trust = ? WHERE id = ?")
+      .run(JSON.stringify(["read", "write", "admin", "approvals"]), "fully_authorized_agent", clientId);
+    expect(await contextOf(token)).toMatchObject({ scopes: ["read", "write"], trust: "review_risky_actions" });
+    await refused(token);
+
+    expect((await runtime.portsFor(human.workspaceId).pendingActions.get(taskId))?.status).toBe("pending");
+    expect(await runtime.portsFor(human.workspaceId).companies.get(target)).not.toBeNull();
   });
 
   it("returns a completed tool error for rejection with the reviewer's note", async () => {
@@ -316,9 +354,7 @@ describe("MCP approval tasks over HTTP", () => {
         },
       },
     };
-    const client = await runtime.identity.resolveMcpToken(key);
-    expect(client).not.toBeNull();
-    const outcome = await runOperation(runtime.catalog, racedPorts, mcpContext(client!), operation, { id: taskId });
+    const outcome = await runOperation(runtime.catalog, racedPorts, await contextOf(token), operation, { id: taskId });
     expect(outcome).toMatchObject({ status: "ok", data: { status: "approved", result } });
     expect(await ports.pendingActions.get(taskId)).toMatchObject({ status: "approved", result });
     const audit = await ports.audit.list({ operation: auditOperation, limit: 10, offset: 0 });
@@ -341,28 +377,35 @@ describe("MCP approval tasks over HTTP", () => {
 
   it("acks cancellation even when the requester's write scope was removed", async () => {
     const taskId = await pending(await company());
-    const client = await runtime.identity.resolveMcpToken(key);
-    expect(client).not.toBeNull();
-    expect((await runtime.run(human, "mcpClient.update", { id: client!.clientId, scopes: ["read"] })).status).toBe("ok");
-    expect((await runtime.identity.resolveMcpToken(key))?.scopes).toEqual(["read"]);
+    const { clientId } = await contextOf(token);
+    expect((await runtime.run(human, "mcpClient.update", { id: clientId, scopes: ["read"] })).status).toBe("ok");
+    expect((await contextOf(token)).scopes).toEqual(["read"]);
     expect((await send(rpc("tasks/cancel", { taskId }))).result).toEqual({ resultType: "complete" });
     expect((await runtime.portsFor(human.workspaceId).pendingActions.get(taskId))?.status).toBe("cancelled");
     expect((await send(rpc("tasks/get", { taskId }))).result.status).toBe("cancelled");
   });
 
-  it("lets read-only and admin-only clients poll and cancel their own tasks", async () => {
-    for (const fixture of [
-      { name: "read-only", scopes: ["read"] as RequestContext["scopes"], tool: "export_csv", args: { entityType: "company" } },
-      { name: "admin-only", scopes: ["admin"] as RequestContext["scopes"], tool: "workspace_update", args: { name: "Unapproved name" } },
+  it("lets read-only and write-only clients poll and cancel their own tasks, and nothing beyond their scope", async () => {
+    const target = await company();
+    const exportCall = { name: "export_csv", arguments: { entityType: "company" } };
+    const deleteCall = { name: "company_delete", arguments: { id: target } };
+    for (const { scope, allowed, denied } of [
+      { scope: "read", allowed: exportCall, denied: deleteCall },
+      { scope: "write", allowed: deleteCall, denied: exportCall },
     ]) {
-      const token = await createKey(fixture.name, fixture.scopes);
-      const called = await send(rpc("tools/call", { name: fixture.tool, arguments: fixture.args, _meta: optIn() }), token);
+      const narrow = await connect(scope);
+      expect((await contextOf(narrow)).scopes).toEqual([scope]);
+      const refused = await send(rpc("tools/call", { ...denied, _meta: optIn() }), narrow);
+      expect(refused.result.isError).toBe(true);
+      expect(JSON.parse(refused.result.content[0].text).error.code).toBe("forbidden");
+
+      const called = await send(rpc("tools/call", { ...allowed, _meta: optIn() }), narrow);
       expect(called.result).toMatchObject({ resultType: "task", status: "input_required" });
       const taskId = called.result.taskId as string;
-      expect((await send(rpc("tasks/get", { taskId }), token)).result.status).toBe("input_required");
-      expect((await send(rpc("tasks/cancel", { taskId }), token)).result).toEqual({ resultType: "complete" });
+      expect((await send(rpc("tasks/get", { taskId }), narrow)).result.status).toBe("input_required");
+      expect((await send(rpc("tasks/cancel", { taskId }), narrow)).result).toEqual({ resultType: "complete" });
       expect((await runtime.portsFor(human.workspaceId).pendingActions.get(taskId))?.status).toBe("cancelled");
-      expect((await send(rpc("tasks/get", { taskId }), token)).result.status).toBe("cancelled");
+      expect((await send(rpc("tasks/get", { taskId }), narrow)).result.status).toBe("cancelled");
     }
   });
 
@@ -376,14 +419,12 @@ describe("MCP approval tasks over HTTP", () => {
     for (const name of hidden) expect(operations.find((op) => op.name === name)?.mcpExpose).toBe(false);
   });
 
-  it("hides tasks from other client keys with the same error as an unknown id", async () => {
+  it("hides tasks from other clients with the same error as an unknown id", async () => {
     const taskId = await pending(await company());
     const unknown = await send(rpc("tasks/get", { taskId: "unknown" }));
-    expect((await send(rpc("tasks/get", { taskId }), otherKey)).error).toEqual(unknown.error);
-    expect((await send(rpc("tasks/cancel", { taskId }), otherKey)).error).toEqual(unknown.error);
-    const other = await runtime.identity.resolveMcpToken(otherKey);
-    expect(other).not.toBeNull();
-    const direct = await runtime.run(mcpContext(other!), "pendingAction.getOwnTask", { id: taskId });
+    expect((await send(rpc("tasks/get", { taskId }), otherToken)).error).toEqual(unknown.error);
+    expect((await send(rpc("tasks/cancel", { taskId }), otherToken)).error).toEqual(unknown.error);
+    const direct = await runtime.run(await contextOf(otherToken), "pendingAction.getOwnTask", { id: taskId });
     expect(direct).toMatchObject({ status: "error", error: { code: "not_found" } });
     expect((await runtime.portsFor(human.workspaceId).pendingActions.get(taskId))?.status).toBe("pending");
   });

@@ -135,7 +135,7 @@ on SQLite from `hc_workspace_access`, on PostgreSQL through
 `crm.workspace_access_state(workspaceId)`, which answers only for the
 transaction's own workspace. The CRM consults it in the web server functions
 (`op`, `whoami`, `changePassword`), `POST /api/ops/:name`, `GET /api/me`, and
-per tool call / resource read on both MCP transports. The contract:
+per tool call or resource read on both HTTP mounts of `/mcp`. The contract:
 
 - **No row → treat as `active`.** Self-hosted databases never get a row, so
   self-hosting is unaffected.
@@ -145,8 +145,8 @@ per tool call / resource read on both MCP transports. The contract:
   expiry arrives, without another hosting request.
 - While locked: login, a locked notice, and `GET /api/me` stay available;
   CRM records, catalog operations, `/api/ops/*`, exports, and MCP must refuse.
-- The check belongs where the request context is resolved (session / MCP key
-  resolution), so every surface inherits it.
+- The check belongs where the CRM resolves the session or MCP OAuth grant,
+  so every surface inherits it.
 
 ## Deltas vs `docs/architecture/hosting-control-api.md`
 

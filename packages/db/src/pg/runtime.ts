@@ -6,7 +6,7 @@
  * legitimately starts with zero workspaces.
  */
 import { buildCatalog, type Catalog, type OpResult, type Ports, type RequestContext } from "@mcpsuite/core";
-import { authServices, csvServices } from "../services.ts";
+import { csvServices } from "../services.ts";
 import { runGated } from "../gated-run.ts";
 import type { IdentityStore } from "../identity.ts";
 import { createPgIdentity } from "./identity.ts";
@@ -28,7 +28,7 @@ export interface PgRuntime {
 
 export async function createPgRuntime(options: PgConnectOptions): Promise<PgRuntime> {
   const handle = await connectPg(options);
-  const catalog = buildCatalog({ auth: authServices, csv: csvServices });
+  const catalog = buildCatalog({ csv: csvServices });
   // PgPorts is structurally assignable to the async Ports contract.
   const portsFor = (workspaceId: string) => createPgPorts(handle.db, workspaceId) as unknown as Ports;
   const identity = createPgIdentity(handle.db);

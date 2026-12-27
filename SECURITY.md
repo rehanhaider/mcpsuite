@@ -23,14 +23,25 @@ to receive security fixes.
 - The web app and MCP HTTP server bind to localhost by default and are meant
   for a single trusted machine or a private network. **Do not expose either
   port to the public internet without a TLS reverse proxy.** Every MCP request
-  — HTTP and stdio alike — must carry an mcpsuite API key (`Authorization: Bearer
-  <key>` for HTTP, `MCPSUITE_API_KEY` for stdio); there is no anonymous mode.
-- MCP API keys are hashed at rest; the plaintext key is shown once at
-  creation. Treat keys like passwords and scope them minimally (`read` <
-  `write` < `approvals`/`admin`), with conservative trust profiles.
-- Risky operations (hard deletes, bulk writes, imports, backups) route
-  through the pending-approval gate for agent actors — weakening trust
-  profiles or approving blindly defeats that layer.
+  needs an OAuth access token in the `Authorization: Bearer` header. There is no
+  anonymous mode.
+- An agent exists only because a signed-in user chose Allow. No one can create an
+  agent or an MCP credential by hand, including through the operation API.
+- Agents are limited to `read` and `write`. They cannot administer the workspace
+  or review approvals, and their access cannot be raised later. Access tokens last 1 hour. Refresh tokens last 30 days and are
+  replaced on use. Only their hashes are stored. Revoke the agent on the **Agents**
+  page to stop both.
+- An OAuth client chooses its own name. Before you choose Allow, check its website
+  and return address, and that you started the connection.
+- The CRM reads an OAuth client's metadata from an address the client supplies. It
+  accepts only HTTPS on the default port and public DNS names. Outbound firewall
+  rules are a useful second barrier.
+- Set `MCPSUITE_BASE_URL` to your exact public HTTPS origin. See the
+  [setup steps](PRODUCTION.md#set-the-public-address) and the
+  [authorization decision record](docs/adr/0003-mcp-authorization.md).
+- Risky operations (hard deletes, bulk writes, imports, exports) by an agent wait
+  until a person approves them. Approving without reading the request defeats that
+  layer.
 - The SQLite database (`data/mcpsuite.db`) and its backups (`data/backups/`)
   contain all CRM data unencrypted; protect them with filesystem permissions
   and disk encryption appropriate to your environment.

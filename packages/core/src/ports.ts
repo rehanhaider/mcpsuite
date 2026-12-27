@@ -374,8 +374,8 @@ export interface McpClientPort {
   getByTokenHash(hash: string): Promise<(McpClient & { workspaceId: string }) | null>;
   create(input: {
     name: string;
+    /** Unique internal reference to the client's OAuth grant; never a credential. */
     tokenHash: string;
-    tokenPrefix: string;
     scopes: McpScope[];
     trust: TrustProfile;
     createdByUserId: string | null;

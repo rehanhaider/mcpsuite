@@ -101,6 +101,16 @@ describe("MCP hosted access enforcement", () => {
     await expect(client.readResource({ uri: "mcpsuite://catalog" })).rejects.toThrow(/workspace_locked/);
   });
 
+  it("reports the lock before an unknown record-context type", async () => {
+    // "constructor" is inherited by every object, so it must not count as a type.
+    const uris = ["mcpsuite://context/unknown/1", "mcpsuite://context/constructor/1"];
+    for (const uri of uris) await expect(client.readResource({ uri })).rejects.toThrow(/Unknown context type/);
+    setAccess("locked", null);
+    for (const uri of [...uris, "mcpsuite://context/company/1"]) {
+      await expect(client.readResource({ uri })).rejects.toMatchObject({ code: WORKSPACE_LOCKED_RPC_CODE });
+    }
+  });
+
   it("honors expiry at read time: future expiry passes, past expiry locks mid-session", async () => {
     setAccess("active", new Date(Date.now() + 60 * 60 * 1000).toISOString());
     expect((await callCompanyList()).isError).toBe(false);

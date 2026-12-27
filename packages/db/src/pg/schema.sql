@@ -1014,7 +1014,7 @@ CREATE POLICY operator_storage ON crm.auth_codes
   WITH CHECK (user_id IN (SELECT id FROM crm.users));
 
 -- --- Cross-workspace lookups (doc §Identity before workspace context) -------
--- Sign-in, session and MCP key resolution must find a user before any
+-- Sign-in, session and MCP grant resolution must find a user before any
 -- workspace is bound, and a transaction without a workspace sees no user
 -- rows. These read-only SECURITY DEFINER functions, owned by the non-login
 -- crm_identity_resolver, answer exactly one keyed question each — a single
@@ -1094,7 +1094,7 @@ AS $$
   WHERE u.id = p_user_id
 $$;
 
--- MCP keys: the creating user must be ACTIVE (pending creators cannot lend
+-- MCP grants: the creating user must be ACTIVE (pending creators cannot lend
 -- authority any more than disabled ones — same resolver-enforced rule).
 CREATE FUNCTION crm.resolve_mcp_key(p_token_hash text)
 RETURNS TABLE (

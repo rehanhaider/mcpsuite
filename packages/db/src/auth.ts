@@ -1,6 +1,6 @@
 /**
  * Identity resolution: web sessions (opaque token, SHA-256 at rest) and MCP
- * API keys → RequestContext. V1 is single-workspace; the workspace id comes
+ * OAuth grants → RequestContext. V1 is single-workspace; the workspace id comes
  * from the caller's membership / client row.
  *
  * Sessions are minted after a successful OpenAuth flow and link to the
@@ -31,7 +31,7 @@ import { invalidateRefreshToken } from "./openauth.ts";
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
 /**
- * How old an MCP key's last-used time gets before a call refreshes it, shared
+ * How old an MCP agent's last-used time gets before a call refreshes it, shared
  * by every adapter. Refreshing it on every call would make each agent read a
  * database write.
  */
@@ -255,14 +255,21 @@ function touchMcpClient(db: Db, clientId: string): void {
 }
 
 /**
- * An agent's authority mirrors the user who created it, evaluated at request
- * time: role = creator's current role, scopes = stored ∩ grantable(role).
- * A revoked key, or a creator who was deleted, disabled, still pending, or
- * removed from the workspace, makes the key inert.
+ * Resolve an OAuth grant's agent by the grant hash stored with it. An agent's
+ * authority mirrors the user who created it, evaluated at request time:
+ * role = creator's current role, scopes = stored ∩ grantable(role). A revoked
+ * agent, or a creator who was deleted, disabled, still pending, or removed from
+ * the workspace, resolves to null.
+ *
+ * The hash is an internal reference, not a credential: never pass a value that
+ * came from a request.
  */
-export function resolveMcpToken(db: Db, bearerToken: string | null | undefined): ResolvedMcpClient | null {
-  if (!bearerToken) return null;
-  const row = db.select().from(t.mcpClients).where(eq(t.mcpClients.tokenHash, sha256Hex(bearerToken))).get();
+export function resolveMcpGrant(db: Db, grantHash: string): ResolvedMcpClient | null {
+  const row = db
+    .select()
+    .from(t.mcpClients)
+    .where(and(eq(t.mcpClients.tokenHash, grantHash), eq(t.mcpClients.tokenPrefix, "oauth")))
+    .get();
   if (!row || row.revokedAt || !row.createdByUserId) return null;
   const creator = db.select().from(t.users).where(eq(t.users.id, row.createdByUserId)).get();
   if (!creator || creator.disabledAt || creator.status !== "active") return null;
@@ -292,10 +299,7 @@ export function resolveMcpToken(db: Db, bearerToken: string | null | undefined):
   };
 }
 
-export function mcpContext(
-  client: ResolvedMcpClient,
-  surface: "mcp_http" | "mcp_stdio" = "mcp_http",
-): RequestContext {
+export function mcpContext(client: ResolvedMcpClient): RequestContext {
   return {
     workspaceId: client.workspaceId,
     actorType: "agent",
@@ -306,6 +310,6 @@ export function mcpContext(
     role: client.role,
     scopes: client.scopes,
     trust: client.trust,
-    surface,
+    surface: "mcp_http",
   };
 }

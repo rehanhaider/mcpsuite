@@ -39,7 +39,7 @@ import {
 } from "../src/pg/repositories.ts";
 import { initPgSchema } from "../src/pg/init.ts";
 import { setTestRolePassword } from "./pg-test-support.ts";
-import { authServices, csvServices } from "../src/services.ts";
+import { csvServices } from "../src/services.ts";
 
 const enabled = process.env.PG_TESTS === "1" && !!process.env.DATABASE_URL;
 
@@ -231,7 +231,6 @@ describe.runIf(enabled)("postgres workspace isolation (crm_app under forced RLS)
     const client = await ports.mcpClients.create({
       name: `${label} agent`,
       tokenHash,
-      tokenPrefix: "mcpsuite_test",
       scopes: ["read", "write"],
       trust: "review_risky_actions",
       createdByUserId: user.id,
@@ -870,7 +869,7 @@ describe.runIf(enabled)("postgres workspace isolation (crm_app under forced RLS)
   });
 
   it("persists failed approval and audit while rolling back the stored operation's partial write", async () => {
-    const catalog = buildCatalog({ auth: authServices, csv: csvServices });
+    const catalog = buildCatalog({ csv: csvServices });
     const owner: RequestContext = { ...systemContext(wsA), actorType: "human", userId: A.userId, surface: "web" };
     const field = await portsA.customFields.createDef({
       entityType: "company", key: "a", label: "A", type: "text", options: [], required: false,
@@ -944,7 +943,7 @@ describe.runIf(enabled)("postgres workspace isolation (crm_app under forced RLS)
   });
 
   it("import.run re-run creates nothing for exactly the same rows, and keeps same-name people apart", async () => {
-    const catalog = buildCatalog({ auth: authServices, csv: csvServices });
+    const catalog = buildCatalog({ csv: csvServices });
     const owner: RequestContext = { ...systemContext(wsA), actorType: "human", userId: A.userId, surface: "web" };
     const csv = "Company,Contact,Title\n,Solo Person,\n,Alex Kim,\n,Alex Kim,Sales\nAlpha Co,Alex Kim,\n";
     const importRun = async () => {

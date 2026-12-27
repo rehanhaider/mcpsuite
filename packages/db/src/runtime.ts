@@ -1,5 +1,5 @@
 /**
- * One-stop wiring for adapters (web server functions, MCP transports):
+ * One-stop wiring for adapters (web server functions, MCP over HTTP):
  * database + catalog + per-request ports.
  *
  * Adapter selection (docs/issues/0023): one database adapter per process,
@@ -34,7 +34,7 @@ import {
 import { getDb, openDatabase, resolveDbPath, type Db } from "./connection.ts";
 import { createPorts } from "./repositories.ts";
 import { bootstrap, type BootstrapResult } from "./bootstrap.ts";
-import { authServices, csvServices } from "./services.ts";
+import { csvServices } from "./services.ts";
 import type { IdentityStore } from "./identity.ts";
 import { createSqliteIdentity } from "./sqlite-identity.ts";
 import { runGated } from "./gated-run.ts";
@@ -50,7 +50,7 @@ export interface RuntimeCore {
   ping(): Promise<void>;
   catalog: Catalog;
   portsFor(workspaceId: string): Ports;
-  /** Sign-in, sessions, codes, MCP keys and the request gates (./identity.ts). */
+  /** Sign-in, sessions, codes, MCP grants and the request gates (./identity.ts). */
   identity: IdentityStore;
   run(ctx: RequestContext, operation: string, input: unknown): Promise<OpResult>;
 }
@@ -82,7 +82,7 @@ let singleton: Runtime | null = null;
 let processRuntime: Promise<AnyRuntime> | null = null;
 
 export function createRuntime(db: Db = getDb()): Runtime {
-  const catalog = buildCatalog({ auth: authServices, csv: csvServices });
+  const catalog = buildCatalog({ csv: csvServices });
   const bootstrapResult = bootstrap(db);
   if (bootstrapResult.ownerSetupCode) {
     // Shown once, on the very first boot against an empty database. This is a

@@ -1,6 +1,6 @@
 /**
  * The identity adapter interface: sign-in, sessions, setup/reset codes,
- * identity linking, MCP API keys, and the two request gates (forced password
+ * identity linking, MCP OAuth grants, and the two request gates (forced password
  * change, hosted workspace lock).
  *
  * Business data already goes through the core `Ports`; this is the matching
@@ -101,14 +101,16 @@ export interface IdentityStore {
   /** The verified email an OpenAuth subject was minted for. */
   emailForAuthSubject(subject: string): Promise<string | null>;
 
-  // --- MCP API keys ------------------------------------------------------------
+  // --- MCP grants --------------------------------------------------------------
 
   /**
-   * Resolve a bearer API key. Authority mirrors the creating user's CURRENT
-   * role; a revoked key, or a creator who is gone, disabled, pending, or no
-   * longer a member, resolves to null.
+   * Resolve the agent behind an OAuth grant by its stored grant hash.
+   * Authority mirrors the creating user's CURRENT role; a revoked agent, or a
+   * creator who is gone, disabled, pending, or no longer a member, resolves to
+   * null. The hash is an internal reference, not a credential: never pass a
+   * value a caller sent.
    */
-  resolveMcpToken(bearerToken: string | null | undefined): Promise<ResolvedMcpClient | null>;
+  resolveMcpGrant(grantHash: string): Promise<ResolvedMcpClient | null>;
 
   // --- request gates -------------------------------------------------------------
 

@@ -5,7 +5,7 @@ import { useState } from "react";
 import { ButtonSpinner } from "~/components/ui.tsx";
 import { Button } from "~/components/ui/button.tsx";
 import { Input } from "~/components/ui/input.tsx";
-import { safeLoginRedirect } from "~/lib/login-redirect.ts";
+import { needsDocumentLoad, safeLoginRedirect } from "~/lib/login-redirect.ts";
 import { whoamiQuery } from "~/routes/__root.tsx";
 import { changePassword, setPassword } from "~/server/fns.ts";
 
@@ -56,6 +56,7 @@ function SetPasswordPage() {
           cta="Set password"
           initialEmail={search.email}
           initialCode={search.code}
+          redirectTo={search.redirect}
         />
       )}
     </AuthShell>
@@ -97,6 +98,7 @@ export function RedeemCodeForm(props: {
   cta: string;
   initialEmail?: string;
   initialCode?: string;
+  redirectTo?: string;
 }) {
   const [email, setEmail] = useState(props.initialEmail ?? "");
   const [code, setCode] = useState(props.initialCode ?? "");
@@ -119,7 +121,10 @@ export function RedeemCodeForm(props: {
         data: { email: email.trim(), code: code.trim(), purpose: props.purpose, password },
       });
       if (res.ok) {
-        navigate({ to: "/login", search: { notice: props.successNotice, email: email.trim() } });
+        navigate({
+          to: "/login",
+          search: { notice: props.successNotice, email: email.trim(), redirect: props.redirectTo },
+        });
       } else {
         setError(res.error);
       }
@@ -208,7 +213,8 @@ function ForcedChangeForm({ redirectTo }: { redirectTo: string }) {
       const res = await changePassword({ data: { current, next } });
       if (res.ok) {
         await queryClient.resetQueries();
-        navigate({ href: redirectTo });
+        if (needsDocumentLoad(redirectTo)) window.location.assign(redirectTo);
+        else navigate({ href: redirectTo });
       } else {
         setError(res.error);
       }

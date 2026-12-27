@@ -5,8 +5,9 @@
  * side is driven through the real route handlers (no server, no browser):
  *
  *   provision through the hosting API (pending owner) → redeem the setup
- *   code → sign in → lock, and the CRM refuses → unlock → transfer ownership
- *   → delete, and the workspace is gone with its service audit redacted.
+ *   code → sign in → connect an agent with OAuth → lock, and the CRM refuses
+ *   → unlock → transfer ownership → delete, and the workspace is gone with its
+ *   service audit redacted.
  *
  * The caller points the web runtime at its database (DB_PATH or DATABASE_URL)
  * and passes hosting control's own environment.
@@ -14,7 +15,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { expect } from "vitest";
+import { expect, onTestFinished, vi } from "vitest";
+import { getRuntimeAsync } from "@mcpsuite/db";
+import { oauthAccessToken } from "../../mcp/test/oauth-flow.ts";
 import { Route as AuthRoute } from "../src/routes/api.auth.$.ts";
 import { Route as MeRoute } from "../src/routes/api.me.ts";
 import { Route as OpsRoute } from "../src/routes/api.ops.$name.ts";
@@ -24,7 +27,8 @@ type Handler = (ctx: { request: Request; params: Record<string, string> }) => Pr
 const handlers = (route: unknown): Record<string, Handler> =>
   (route as { options: { server: { handlers: Record<string, Handler> } } }).options.server.handlers;
 
-const ORIGIN = "http://e2e.local"; // never bound to a socket
+// Never bound to a socket. Loopback, because OAuth refuses plain http elsewhere.
+const ORIGIN = "http://localhost:2222";
 const HC_KEY = "hc_e2e_service_key_0123456789abcdef";
 const HC_DIR = fileURLToPath(new URL("../../../packages/hosting-control/", import.meta.url));
 const sha256Hex = (v: string): string => createHash("sha256").update(v).digest("hex");
@@ -91,6 +95,10 @@ async function startHostingControl(
 }
 
 export async function runHostingLifecycleFlow(database: HostingE2eDatabase): Promise<void> {
+  vi.stubEnv("MCPSUITE_BASE_URL", ORIGIN);
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
   const hc = await startHostingControl(database.hostingEnv);
   try {
     expect(hc.adapter).toBe(database.adapter);
@@ -148,20 +156,31 @@ export async function runHostingLifecycleFlow(database: HostingE2eDatabase): Pro
     const owner = await signIn(ownerEmail, "hosted-owner-password-1");
     expect(await (await me(owner)).json()).toMatchObject({ userId: ownerUserId, workspaceId, role: "owner", accessMode: "active" });
     expect((await op(owner, "company.create", { name: "Hosted Company" })).status).toBe(200);
-    const keyed = await op(owner, "mcpClient.create", { name: "Hosted agent", scopes: ["read"] });
-    const apiKey = ((await keyed.json()) as { data: { token: string } }).data.token;
-    const mcpCall = async () => {
+    const direct = await op(owner, "mcpClient.create", { name: "Hosted key agent", scopes: ["read"] });
+    expect(direct.status).toBe(403);
+    expect(await direct.json()).toMatchObject({ status: "error", error: { code: "forbidden" } });
+    const ownerSession = decodeURIComponent(owner.cookie.slice("mcpsuite_session=".length));
+    const accessToken = await oauthAccessToken(await getRuntimeAsync(), ownerSession, ORIGIN, "read");
+    const mcpCall = async (bearer = accessToken) => {
       const res = await handlers(McpRoute).POST!({
         request: postJson(
           "/mcp",
           { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "company_list", arguments: {} } },
-          { authorization: `Bearer ${apiKey}`, accept: "application/json, text/event-stream" },
+          { authorization: `Bearer ${bearer}`, accept: "application/json, text/event-stream" },
         ),
         params: {},
       });
-      return (await res.json()) as { result?: { isError?: boolean }; error?: { code: number } };
+      const body = (await res.json()) as { result?: { isError?: boolean; content?: Array<{ text: string }> }; error?: unknown };
+      return { status: res.status, ...body };
     };
-    expect((await mcpCall()).result?.isError).toBeFalsy();
+    const expectMcpWorks = async () => {
+      const call = await mcpCall();
+      expect(call.status).toBe(200);
+      expect(call.result?.isError).toBeFalsy();
+      expect(call.result?.content?.[0]?.text).toContain("Hosted Company");
+    };
+    await expectMcpWorks();
+    expect(await mcpCall(`mcpsuite_${"0".repeat(48)}`)).toMatchObject({ status: 401, error: "unauthorized" });
 
     // 3. Lock: the CRM refuses operations and tool calls; /api/me reports it.
     expect((await hosting("PUT", `/api/v1/workspaces/${workspaceId}/access`, { accessMode: "locked", reason: "e2e" })).status).toBe(200);
@@ -169,12 +188,12 @@ export async function runHostingLifecycleFlow(database: HostingE2eDatabase): Pro
     const refused = await op(owner, "company.list", {});
     expect(refused.status).toBe(403);
     expect(await refused.json()).toMatchObject({ status: "error", error: { code: "workspace_locked" } });
-    expect((await mcpCall()).error?.code).toBe(-32003);
+    expect(await mcpCall()).toMatchObject({ status: 200, error: { code: -32003 } });
 
     // 4. Unlock: work resumes.
     expect((await hosting("PUT", `/api/v1/workspaces/${workspaceId}/access`, { accessMode: "active", reason: "e2e" })).status).toBe(200);
     expect((await op(owner, "company.list", {})).status).toBe(200);
-    expect((await mcpCall()).result?.isError).toBeFalsy();
+    await expectMcpWorks();
 
     // 5. Transfer ownership to an invited member who has signed in.
     const memberEmail = "member@e2e-hosting.test";
@@ -189,13 +208,14 @@ export async function runHostingLifecycleFlow(database: HostingE2eDatabase): Pro
     expect(await (await me(member)).json()).toMatchObject({ role: "owner", workspaceId });
     expect(await (await me(owner)).json()).toMatchObject({ role: "admin", workspaceId });
 
-    // 6. Delete: the workspace, its users and their sign-ins are gone; the
-    //    service audit keeps only the one-way hash.
+    // 6. Delete: the workspace, its users, their sign-ins and their agents'
+    //    access are gone; the service audit keeps only the one-way hash.
     expect(await database.serviceAuditRows({ workspaceId })).toBeGreaterThan(0);
     expect((await hosting("DELETE", `/api/v1/workspaces/${workspaceId}`, { reason: "e2e" })).status).toBe(204);
     expect(await database.workspaceRows(workspaceId)).toBe(0);
     expect((await me(owner)).status).toBe(401);
     expect((await me(member)).status).toBe(401);
+    expect(await mcpCall()).toMatchObject({ status: 401, error: "unauthorized" });
     const again = await handlers(AuthRoute).POST!({
       request: postJson("/api/auth/login", { email: ownerEmail, password: "hosted-owner-password-1" }),
       params: {},

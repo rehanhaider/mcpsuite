@@ -65,7 +65,7 @@ describe.runIf(ENABLED)("sign-in to MCP, end to end — PostgreSQL (crm_app unde
     }
   });
 
-  it("setup code → sign in → /api/me → /api/ops → API key → MCP tool", async () => {
+  it("setup code → sign in → /api/me → /api/ops → OAuth → MCP tool", async () => {
     await runSignInToMcpFlow({ email: seed.email, setupCode: seed.setupCode, workspaceId: seed.workspaceId });
   });
 });

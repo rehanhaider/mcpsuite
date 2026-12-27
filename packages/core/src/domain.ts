@@ -914,7 +914,7 @@ export function auditChanges(event: Pick<AuditEvent, "meta">): AuditChanges | nu
   return parsed.success ? (parsed.data as AuditChanges) : null;
 }
 
-export type Surface = "web" | "mcp_http" | "mcp_stdio" | "api" | "system";
+export type Surface = "web" | "mcp_http" | "api" | "system";
 
 export const zAuditFilter = z.object({
   actorType: z.enum(["human", "agent", "system"]).optional(),
@@ -932,7 +932,6 @@ export const zAuditFilter = z.object({
 export interface McpClient {
   id: string;
   name: string;
-  tokenPrefix: string;
   scopes: McpScope[];
   trust: TrustProfile;
   createdByUserId: string | null;

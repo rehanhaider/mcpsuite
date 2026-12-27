@@ -13,9 +13,7 @@ export {
   type RuntimeCore,
 } from "./runtime.ts";
 export {
-  authServices,
   csvServices,
-  generateMcpToken,
   generatePassword,
   hashPassword,
   sha256Hex,
@@ -30,7 +28,7 @@ export {
   type UnprovisionedSession,
   verifyUserPassword,
   webContext,
-  resolveMcpToken,
+  resolveMcpGrant,
   mcpContext,
   passwordChangeRequiredResult,
   userMustChangePassword,

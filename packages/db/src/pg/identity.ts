@@ -17,7 +17,7 @@
  * Every method runs in the request's ambient transaction (./tx.ts): it joins
  * one opened by `withTransaction`, `ports.tx` or another method, and
  * otherwise opens its own. Identity flows discover their workspace part-way
- * (a code or a key resolves it), so a transaction starts unbound and binds
+ * (a code or a grant resolves it), so a transaction starts unbound and binds
  * once the workspace is known.
  *
  * The same store serves hosting control (crm_operator), which may only issue
@@ -156,6 +156,16 @@ export function createPgIdentity(db: PgDb, options: { hooks?: IdentityTestHooks 
   const kvRemove = async (x: PgDb, key: string): Promise<void> => {
     await rows(x, sql`DELETE FROM crm.openauth_kv WHERE key = ${key}`);
   };
+  const kvTake = async (x: PgDb, key: string): Promise<{ value: string; expiry: number | null } | null> => {
+    // A concurrent take waits on the row lock, then finds the row gone.
+    const [row] = await rows<{ value: unknown; expires_at: unknown }>(
+      x,
+      sql`DELETE FROM crm.openauth_kv WHERE key = ${key} RETURNING value, expires_at`,
+    );
+    const expiry = expiryOf(row?.expires_at);
+    if (!row || (expiry !== null && expiry <= Date.now())) return null;
+    return { value: JSON.stringify(row.value), expiry };
+  };
   const kvScan = async (x: PgDb, prefix: string): Promise<Array<{ key: string; value: string; expiry: number | null }>> => {
     const found = await rows<{ key: string; value: unknown; expires_at: unknown }>(
       x,
@@ -183,6 +193,7 @@ export function createPgIdentity(db: PgDb, options: { hooks?: IdentityTestHooks 
       return Number(row!.value);
     }),
     remove: (key) => inTx(null, (x) => kvRemove(x, key)),
+    take: (key) => inTx(null, (x) => kvTake(x, key)),
     scanPrefix: (prefix) => inTx(null, (x) => kvScan(x, prefix)),
   };
 
@@ -574,11 +585,10 @@ export function createPgIdentity(db: PgDb, options: { hooks?: IdentityTestHooks 
         return row?.email ?? null;
       }),
 
-    // --- MCP keys ---------------------------------------------------------
+    // --- MCP grants -------------------------------------------------------
 
-    resolveMcpToken: async (bearerToken) => {
-      if (!bearerToken) return null;
-      return inTx(null, async (x): Promise<ResolvedMcpClient | null> => {
+    resolveMcpGrant: (grantHash) =>
+      inTx(null, async (x): Promise<ResolvedMcpClient | null> => {
         const [key] = await rows<{
           client_id: string;
           workspace_id: string;
@@ -587,7 +597,7 @@ export function createPgIdentity(db: PgDb, options: { hooks?: IdentityTestHooks 
           scopes: unknown;
           trust: string;
           enabled: boolean;
-        }>(x, sql`SELECT * FROM crm.resolve_mcp_key(${sha256Hex(bearerToken)})`);
+        }>(x, sql`SELECT * FROM crm.resolve_mcp_key(${grantHash})`);
         // Revoked, creator gone/disabled/pending, or creator no longer a member.
         if (!key || !key.enabled || !key.user_id || !key.role) return null;
         await bindAmbientWorkspace(db, key.workspace_id);
@@ -595,11 +605,12 @@ export function createPgIdentity(db: PgDb, options: { hooks?: IdentityTestHooks 
           x,
           sql`WITH touched AS (
                 UPDATE crm.mcp_clients SET last_used_at = now()
-                WHERE id = ${key.client_id}::uuid
+                WHERE id = ${key.client_id}::uuid AND token_prefix = 'oauth'
                   AND (last_used_at IS NULL OR last_used_at < now() - ${MCP_LAST_USED_REFRESH_MS} * interval '1 millisecond')
               )
-              SELECT name FROM crm.mcp_clients WHERE id = ${key.client_id}::uuid`,
+              SELECT name FROM crm.mcp_clients WHERE id = ${key.client_id}::uuid AND token_prefix = 'oauth'`,
         );
+        // Not an OAuth agent: a row left over from a removed API key.
         if (!client) return null;
         const role = key.role as Role;
         const scopes = Array.isArray(key.scopes) ? (key.scopes as McpScope[]) : [];
@@ -612,8 +623,7 @@ export function createPgIdentity(db: PgDb, options: { hooks?: IdentityTestHooks 
           userId: key.user_id,
           role,
         };
-      });
-    },
+      }),
 
     // --- gates ------------------------------------------------------------
 

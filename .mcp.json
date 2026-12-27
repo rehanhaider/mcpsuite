@@ -1,9 +1,8 @@
 {
   "mcpServers": {
     "mcpsuite-crm": {
-      "command": "bash",
-      "args": [".scripts/mcp-stdio.sh"],
-      "env": { "MCPSUITE_API_KEY": "${MCPSUITE_API_KEY}" }
+      "type": "http",
+      "url": "http://localhost:2222/mcp"
     }
   }
 }

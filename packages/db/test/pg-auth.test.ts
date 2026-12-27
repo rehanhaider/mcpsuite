@@ -296,7 +296,6 @@ describe.runIf(enabled)("postgres OpenAuth identity model (crm_app under forced 
     await portsA.mcpClients.create({
       name: "Revocable agent",
       tokenHash,
-      tokenPrefix: "mcpsuite_test",
       scopes: ["read"],
       trust: "review_risky_actions",
       createdByUserId: u.id,
@@ -322,7 +321,6 @@ describe.runIf(enabled)("postgres OpenAuth identity model (crm_app under forced 
     await portsA.mcpClients.create({
       name: "Pending-owned agent",
       tokenHash: pendingHash,
-      tokenPrefix: "mcpsuite_test",
       scopes: ["read"],
       trust: "review_risky_actions",
       createdByUserId: pendingId,
@@ -340,7 +338,6 @@ describe.runIf(enabled)("postgres OpenAuth identity model (crm_app under forced 
     const activeClient = await portsA.mcpClients.create({
       name: "Sweep active",
       tokenHash: `mcp-hash-${Math.random().toString(36).slice(2)}`,
-      tokenPrefix: "mcpsuite_test",
       scopes: ["read"],
       trust: "review_risky_actions",
       createdByUserId: u.id,
@@ -348,7 +345,6 @@ describe.runIf(enabled)("postgres OpenAuth identity model (crm_app under forced 
     const preRevoked = await portsA.mcpClients.create({
       name: "Sweep already revoked",
       tokenHash: `mcp-hash-${Math.random().toString(36).slice(2)}`,
-      tokenPrefix: "mcpsuite_test",
       scopes: ["read"],
       trust: "review_risky_actions",
       createdByUserId: u.id,
@@ -591,7 +587,6 @@ describe.runIf(enabled)("postgres OpenAuth identity model (crm_app under forced 
     const client = await portsA.mcpClients.create({
       name: "Victim agent",
       tokenHash: `mcp-hash-${Math.random().toString(36).slice(2)}`,
-      tokenPrefix: "mcpsuite_test",
       scopes: ["read", "write"],
       trust: "review_risky_actions",
       createdByUserId: victim.id,
@@ -599,7 +594,6 @@ describe.runIf(enabled)("postgres OpenAuth identity model (crm_app under forced 
     const revoked = await portsA.mcpClients.create({
       name: "Victim revoked agent",
       tokenHash: `mcp-hash-${Math.random().toString(36).slice(2)}`,
-      tokenPrefix: "mcpsuite_test",
       scopes: ["read"],
       trust: "review_risky_actions",
       createdByUserId: victim.id,
