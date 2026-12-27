@@ -36,9 +36,19 @@ Open an issue first for anything beyond a small fix.
 
 ## Developer sign-off (DCO)
 
-By contributing you certify the [Developer Certificate of Origin 1.1](https://developercertificate.org/).
-Sign your commits with `git commit -s` (adds a `Signed-off-by:` trailer).
+Read the [Developer Certificate of Origin 1.1](DCO) before contributing.
+If you can certify that you have the right to submit your contribution under
+the project's license, sign off each commit with `git commit -s`. Git adds a
+`Signed-off-by:` trailer using your configured name and email. This information
+becomes part of the public commit history.
+
+The pull request check looks for a trailer matching the author name and email
+on each commit. To add a missing sign-off to your own most recent commit before
+pushing, run `git commit --amend --no-edit -s`. Only sign for yourself.
 
 ## License
 
-Contributions are accepted under **AGPL-3.0-only** (see `LICENSE`).
+You retain copyright and contribute to this repository under
+[AGPL-3.0-only](LICENSE). Submit standalone recipes, approval-policy presets
+and schema packs to [MCP Suite Recipes](https://github.com/rehanhaider/mcpsuite-recipes)
+under Apache-2.0. See the [licensing FAQ](docs/licensing.md).

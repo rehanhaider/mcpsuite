@@ -87,7 +87,11 @@ See [AGENTS.md](AGENTS.md) for the code architecture and conventions,
 
 ## License
 
-AGPL-3.0-only. See [LICENSE](LICENSE).
+The CRM is licensed under [AGPL-3.0-only](LICENSE). Community recipes,
+approval-policy presets and schema packs live in
+[MCP Suite Recipes](https://github.com/rehanhaider/mcpsuite-recipes) under Apache-2.0.
+The [licensing FAQ](docs/licensing.md) covers self-hosting, managed hosting,
+CRM modifications and recipe use.
 
 "MCP Suite" and the MCP Suite logo are trademarks of Rehan Haider. The
 licence covers the code, not the name or logo. See

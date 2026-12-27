@@ -19,6 +19,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  dco:
+    name: Developer Certificate of Origin
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check author sign-off on every PR commit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # Exclude the base history and GitHub's synthetic merge commit.
+          commits=$(git rev-list "$BASE_SHA..$HEAD_SHA")
+          failed=0
+          for commit in $commits; do
+            author=$(git show -s --format='%an <%ae>' "$commit")
+            signoffs=$(git show -s --format='%(trailers:key=Signed-off-by,valueonly)' "$commit")
+            if ! grep -Fxq -- "$author" <<< "$signoffs"; then
+              echo "::error::Commit $commit needs a Signed-off-by trailer matching its author. See CONTRIBUTING.md for git commit -s."
+              failed=1
+            fi
+          done
+          exit "$failed"
+
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 20
