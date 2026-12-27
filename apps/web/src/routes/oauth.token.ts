@@ -3,11 +3,9 @@
  * grant rules and CORS headers live in @mcpsuite/mcp; this file only mounts them.
  */
 import { createFileRoute } from "@tanstack/react-router";
-import { getRuntimeAsync } from "@mcpsuite/db";
-import { oauthToken } from "@mcpsuite/mcp";
+import { handleTokenRequest } from "~/server/mcp-oauth.tsx";
 
-const handle = async ({ request }: { request: Request }): Promise<Response> =>
-  oauthToken(request, await getRuntimeAsync());
+const handle = ({ request }: { request: Request }) => handleTokenRequest(request);
 
 export const Route = createFileRoute("/oauth/token")({
   server: { handlers: { POST: handle, OPTIONS: handle } },

@@ -4,6 +4,7 @@
  * validation and tokens.
  */
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -265,6 +266,11 @@ describe("mounted endpoints", () => {
     mcp.oauthMetadata.mockReturnValue(reply);
     expect(await handlersOf(WellKnown)[method]!({ request })).toBe(reply);
     expect(mcp.oauthMetadata).toHaveBeenCalledWith(request);
+  });
+
+  it.each(["oauth.authorize", "oauth.token"])("keeps database access out of the %s route", (route) => {
+    const source = readFileSync(new URL(`../src/routes/${route}.ts`, import.meta.url), "utf8");
+    expect(source).not.toMatch(/["']@mcpsuite\/db(?:\/|["'])/);
   });
 
   it.each(["POST", "OPTIONS"])("hands %s token requests to @mcpsuite/mcp", async (method) => {

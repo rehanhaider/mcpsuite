@@ -1,5 +1,5 @@
 /**
- * The MCP consent page: a signed-in user allows or refuses a client.
+ * MCP consent and token exchange for the web server.
  * @mcpsuite/mcp validates the request, stores the consent and builds the
  * redirect back. Import this only from server handlers.
  */
@@ -8,7 +8,7 @@ import { Zap } from "lucide-react";
 import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { getRuntimeAsync } from "@mcpsuite/db";
-import { beginMcpConsent, finishMcpConsent, type McpConsent } from "@mcpsuite/mcp";
+import { beginMcpConsent, finishMcpConsent, oauthToken, type McpConsent } from "@mcpsuite/mcp";
 import { Button } from "~/components/ui/button.tsx";
 import { Input } from "~/components/ui/input.tsx";
 import { safeLoginRedirect } from "~/lib/login-redirect.ts";
@@ -41,6 +41,10 @@ const SECURITY_HEADERS = {
   "x-content-type-options": "nosniff",
   "x-frame-options": "DENY",
 };
+
+export async function handleTokenRequest(request: Request): Promise<Response> {
+  return oauthToken(request, await getRuntimeAsync());
+}
 
 /** GET: send the user to sign in if needed, then ask them about the client. */
 export async function showConsent(request: Request): Promise<Response> {
