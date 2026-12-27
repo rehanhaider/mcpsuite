@@ -46,10 +46,10 @@ If you lose the code, use the owner recovery command below.
 
 Compose uses the latest stable release by default. To pin an exact published
 version, set `MCPSUITE_VERSION` in a `.env` file next to `docker-compose.yml`.
-For example, to pin `0.1.0` once it is published, add this line to `.env`:
+For example, to pin `1.0.0` once it is published, add this line to `.env`:
 
 ```dotenv
-MCPSUITE_VERSION=0.1.0
+MCPSUITE_VERSION=1.0.0
 ```
 
 Then check the resolved image and apply the pin:
@@ -65,7 +65,7 @@ The Compose file reads the pin with:
     image: rehanhaider/mcpsuite-crm:${MCPSUITE_VERSION:-latest}
 ```
 
-The example resolves to `rehanhaider/mcpsuite-crm:0.1.0`. Release image tags omit the
+The example resolves to `rehanhaider/mcpsuite-crm:1.0.0`. Release image tags omit the
 leading `v` used in Git tags.
 
 ## Update

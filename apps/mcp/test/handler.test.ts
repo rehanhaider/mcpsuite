@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { RequestContext } from "@mcpsuite/core";
 import { createRuntime, openDatabase, type AnyRuntime, type Db, type Runtime } from "@mcpsuite/db";
 import { handleMcpRequest } from "../src/handler.ts";
+import { version } from "../../../package.json";
 import { SERVER_INFO, WORKSPACE_LOCKED_RPC_CODE } from "../src/server.ts";
 
 let dir: string;
@@ -134,8 +135,8 @@ describe("handleMcpRequest", () => {
   it("serves an authorized initialize + tools/list JSON-RPC roundtrip", async () => {
     const init = await handleMcpRequest(mcpRequest(INITIALIZE), runtime);
     expect(init.status).toBe(200);
-    const initPayload = (await init.json()) as { result: { serverInfo: { name: string } } };
-    expect(initPayload.result.serverInfo.name).toBe(SERVER_INFO.name);
+    const initPayload = (await init.json()) as { result: { serverInfo: { name: string; version: string } } };
+    expect(initPayload.result.serverInfo).toEqual({ name: SERVER_INFO.name, version });
 
     const list = await handleMcpRequest(
       mcpRequest(rpc("tools/list", {}, 2), { "mcp-protocol-version": "2025-03-26" }),

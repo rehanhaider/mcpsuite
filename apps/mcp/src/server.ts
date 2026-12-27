@@ -14,8 +14,9 @@ import type { ZodRawShape } from "zod";
 import type { z } from "zod";
 import type { OperationDef, OpResult, RequestContext } from "@mcpsuite/core";
 import { WORKSPACE_LOCKED_MESSAGE, workspaceLockedResult, type AnyRuntime } from "@mcpsuite/db";
+import rootPackage from "../../../package.json" with { type: "json" };
 
-export const SERVER_INFO = { name: "mcpsuite-crm", version: "0.1.0" } as const;
+export const SERVER_INFO = { name: "mcpsuite-crm", version: rootPackage.version } as const;
 
 /** Shared by every server: HTTP builds one server per request, and a validator each would be built and dropped unused. */
 const jsonSchemaValidator = new AjvJsonSchemaValidator();
