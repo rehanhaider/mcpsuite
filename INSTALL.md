@@ -44,10 +44,10 @@ If you lose the code, use the owner recovery command below.
 
 Compose uses the latest stable release by default. To pin an exact published
 version, set `MCPSUITE_VERSION` in a `.env` file next to `docker-compose.yml`.
-For example, to pin `1.0.0`, add this line to `.env`:
+For example, to pin `1.1.0`, add this line to `.env`:
 
 ```dotenv
-MCPSUITE_VERSION=1.0.0
+MCPSUITE_VERSION=1.1.0
 ```
 
 Then check the resolved image and apply the pin:
@@ -63,10 +63,17 @@ The Compose file reads the pin with:
     image: rehanhaider/mcpsuite-crm:${MCPSUITE_VERSION:-latest}
 ```
 
-The example resolves to `rehanhaider/mcpsuite-crm:1.0.0`. Release image tags omit the
+The example resolves to `rehanhaider/mcpsuite-crm:1.1.0`. Release image tags omit the
 leading `v` used in Git tags.
 
 ## Update
+
+**MCP connections in 1.1.0** use HTTP and browser OAuth. API keys and the
+local stdio launcher have been removed. For remote connections,
+[set the public HTTPS origin](PRODUCTION.md#set-the-public-address).
+To [connect an app](docs/mcp.md), enter the CRM’s `/mcp` URL in an app
+that supports OAuth with Client ID Metadata Documents and approve access
+in your browser.
 
 Run this command from the directory that contains `docker-compose.yml`:
 
