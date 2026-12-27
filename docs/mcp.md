@@ -76,8 +76,14 @@ website, such as "Codex (chatgpt.com)". It acts for you, with these limits:
 - It cannot approve or reject requests, or use tools that need the `admin` or
   `approvals` scope. Those tools return `forbidden`.
 
-An agent's access can be reduced but not increased. To give an app more access,
-revoke it and connect it again.
+An agent's access can be reduced but not increased. If an agent has both `read`
+and `write`, choose **Remove write** or **Remove read** on its card on the
+**Agents** page, then confirm. The change takes effect at once. You can do this
+for your own agents. Admins and owners can do it for anyone's. The page offers
+only changes that the agent owner's current role allows. For example, if the
+owner is now a viewer, only **Remove write** appears. To remove the last
+permission, choose **Revoke**. To give an app more access, revoke it and connect
+it again.
 
 ## Disconnect an app
 

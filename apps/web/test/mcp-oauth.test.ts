@@ -334,8 +334,9 @@ describe("Agents page", () => {
     expect(html.match(/No connected apps/g)).toHaveLength(1);
   });
 
-  it("offers sign-in only: no keys, commands or access settings", () => {
-    const html = renderPage("owner", [{}]);
+  it("offers no keys, commands or way to add access or change trust", () => {
+    const html = renderPage("owner", [{}, { id: "c2", scopes: ["read"] }]);
+    expect(html).not.toMatch(/>(add|allow|restore|grant)\b[^<]*<\/button>/i);
     expect(html).not.toMatch(/api key|bearer|stdio|mcp add|trust profile|new agent/i);
     expect(html).not.toMatch(/<(input|select|pre)\b|role="checkbox"/);
   });
@@ -410,6 +411,50 @@ describe("Agents page", () => {
     expect(op).toHaveBeenCalledWith({
       data: expect.objectContaining({ name: "mcpClient.revoke", input: { id: "c1" } }),
     });
+  });
+
+  it.each([
+    ["write", "read"],
+    ["read", "write"],
+  ])("removes %s and keeps %s, only after confirmation", async (removed, kept) => {
+    const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+    vi.stubGlobal("confirm", confirm);
+    vi.mocked(op).mockResolvedValue(JSON.stringify({ status: "ok", data: {} }));
+    renderPage("member", [{}]);
+    clickButton(`Remove ${removed} from Codex (chatgpt.com)`);
+    expect(confirm).toHaveBeenCalledWith(
+      `Remove ${removed} access from "Codex (chatgpt.com)"? This takes effect immediately. To restore it, the app must be connected again.`,
+    );
+    // A mutation would call the server a few microtasks later.
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(op).not.toHaveBeenCalled();
+    clickButton(`Remove ${removed} from Codex (chatgpt.com)`);
+    await vi.waitFor(() => expect(toast.success).toHaveBeenCalledWith("Access reduced"));
+    expect(op).toHaveBeenCalledOnce();
+    const { data } = vi.mocked(op).mock.calls[0]![0] as { data: { name: string; input: unknown } };
+    expect(data.name).toBe("mcpClient.update");
+    expect(data.input).toStrictEqual({ id: "c1", scopes: [kept] });
+  });
+
+  const REVOKED = { revokedAt: "2026-01-02T00:00:00.000Z" };
+  const OTHERS = { createdByUserId: "u2" };
+  const sam = (role: string) => [{ id: "u2", name: "Sam", role }];
+  it.each<[string, string, Partial<typeof CLIENT>, object[] | undefined, string[]]>([
+    ["a member on their own app", "member", {}, undefined, ["write", "read"]],
+    ["a member on another user's app", "member", OTHERS, undefined, []],
+    ["an admin on a member's app", "admin", OTHERS, sam("member"), ["write", "read"]],
+    ["an owner on a member's app", "owner", OTHERS, sam("member"), ["write", "read"]],
+    ["an admin on the app of a user who is now a viewer", "admin", OTHERS, sam("viewer"), ["write"]],
+    ["an admin before the owner is known", "admin", OTHERS, undefined, []],
+    ["an admin on an app without an owner", "admin", OTHERS, [], []],
+    ["a member on their revoked app", "member", REVOKED, undefined, []],
+    ["an admin on a revoked app", "admin", { ...OTHERS, ...REVOKED }, sam("member"), []],
+    ["a member on a read-only app", "member", { scopes: ["read"] }, undefined, []],
+    ["a member on a write-only app", "member", { scopes: ["write"] }, undefined, []],
+  ])("offers %s the right permissions to remove", (_case, role, client, users, offered) => {
+    const html = renderPage(role, [client], users);
+    expect(html).toContain("Codex (chatgpt.com)");
+    expect([...html.matchAll(/>Remove (\w+)<\/button>/g)].map(([, scope]) => scope)).toEqual(offered);
   });
 
   it("shows a viewer one explanation and nothing to connect or revoke", () => {

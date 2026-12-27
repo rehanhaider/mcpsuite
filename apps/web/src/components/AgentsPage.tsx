@@ -110,6 +110,7 @@ export function AgentsPage() {
   // Admins see everyone's apps, so they need the owners' names and roles.
   const users = useQuery({ ...opQuery<User[]>("user.list"), enabled: isAdmin });
   const revoke = useOp("mcpClient.revoke", { successToast: "Access revoked" });
+  const reduce = useOp("mcpClient.update", { successToast: "Access reduced" });
 
   const ownerOf = (client: McpClient): Owner => {
     if (auth?.user && client.createdByUserId === auth.user.id)
@@ -148,7 +149,16 @@ export function AgentsPage() {
                 key={c.id}
                 client={c}
                 owner={ownerOf(c)}
-                canRevoke={isAdmin || c.createdByUserId === auth?.user?.id}
+                canManage={isAdmin || c.createdByUserId === auth?.user?.id}
+                reducing={reduce.isPending}
+                onRemove={(scope) => {
+                  if (
+                    confirm(
+                      `Remove ${scope} access from "${c.name}"? This takes effect immediately. To restore it, the app must be connected again.`,
+                    )
+                  )
+                    reduce.mutate({ id: c.id, scopes: [OTHER_SCOPE[scope]] });
+                }}
                 onRevoke={() => {
                   if (
                     confirm(
@@ -173,6 +183,26 @@ export function AgentsPage() {
   );
 }
 
+type AccessScope = "read" | "write";
+
+/** The permission an app keeps when the other is removed. */
+const OTHER_SCOPE: Record<AccessScope, AccessScope> = {
+  write: "read",
+  read: "write",
+};
+
+/**
+ * What can be removed from an app with both permissions. The server accepts only
+ * a remainder that the owner's current role allows.
+ */
+function removableScopes(client: McpClient, role: Role): AccessScope[] {
+  if (!client.scopes.includes("read") || !client.scopes.includes("write"))
+    return [];
+  return (["write", "read"] as const).filter(
+    (scope) => clampScopes([OTHER_SCOPE[scope]], role).length > 0,
+  );
+}
+
 interface Owner {
   label: string;
   /** Unknown while the user list loads, or when the owner is gone. */
@@ -183,14 +213,23 @@ interface Owner {
 function ClientCard({
   client: c,
   owner,
-  canRevoke,
+  canManage,
+  reducing,
+  onRemove,
   onRevoke,
 }: {
   client: McpClient;
   owner: Owner;
-  canRevoke: boolean;
+  canManage: boolean;
+  /** A permission is being removed, from this app or another. */
+  reducing: boolean;
+  onRemove(scope: AccessScope): void;
   onRevoke(): void;
 }) {
+  const removable =
+    !c.revokedAt && canManage && owner.role
+      ? removableScopes(c, owner.role)
+      : [];
   return (
     <div
       className={`rounded-xl border border-border bg-card p-4 ${c.revokedAt ? "opacity-55" : ""}`}
@@ -216,7 +255,7 @@ function ClientCard({
             {`Owner: ${owner.label} · ${c.lastUsedAt ? `Last used ${relativeTime(c.lastUsedAt)}` : "Never used"}`}
           </p>
         </div>
-        {!c.revokedAt && canRevoke ? (
+        {!c.revokedAt && canManage ? (
           <Button
             variant="outline"
             size="xs"
@@ -230,6 +269,22 @@ function ClientCard({
       </div>
       {!c.revokedAt && owner.role ? (
         <Access client={c} role={owner.role} />
+      ) : null}
+      {removable.length > 0 ? (
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          {removable.map((scope) => (
+            <Button
+              key={scope}
+              variant="outline"
+              size="xs"
+              aria-label={`Remove ${scope} from ${c.name}`}
+              disabled={reducing}
+              onClick={() => onRemove(scope)}
+            >
+              {`Remove ${scope}`}
+            </Button>
+          ))}
+        </div>
       ) : null}
     </div>
   );
