@@ -1,7 +1,7 @@
 # Contributing to MCP Suite CRM
 
-Thanks for your interest. The project is in its `0.x` phase: architecture is
-still settling, so the contribution posture is deliberately narrow for now.
+Thanks for your interest. We welcome small fixes and feedback. Please discuss
+larger changes with the maintainers before opening a pull request.
 
 ## What's welcome right now
 
@@ -14,8 +14,7 @@ still settling, so the contribution posture is deliberately narrow for now.
 - New entities, new operations, new transports.
 - Anything that changes the shape of `packages/core`.
 
-Open an issue first for anything beyond a small fix; PRs that reshape core
-without prior discussion will likely be declined regardless of quality.
+Open an issue first for anything beyond a small fix.
 
 ## Ground rules for code
 
@@ -26,10 +25,10 @@ without prior discussion will likely be declined regardless of quality.
 2. **DB access only via `packages/db` repositories** implementing the ports in
    `packages/core/src/ports.ts`. No SQL outside `packages/db`.
 3. **Schema changes edit the hand-written schema files**
-   (`packages/db/src/schema-sql.ts`, `packages/db/src/pg/schema.sql`) — the
-   product is pre-release, so there is no migration system yet. In-place
-   upgrade machinery arrives with the first post-release schema change, keyed
-   off the version stamp. Never edit a live database by hand.
+   (`packages/db/src/schema-sql.ts`, `packages/db/src/pg/schema.sql`) and
+   mirror them in `packages/db/src/schema.ts`. The first schema change after
+   1.0.0 must include an in-place upgrade path for existing databases using
+   the schema version stamp. Never edit a live database by hand.
 4. **Checks must pass**: `make typecheck && make test` (and `make build` if
    you touched the web app).
 5. **No new runtime dependencies** without discussion — the dependency budget
@@ -38,12 +37,8 @@ without prior discussion will likely be declined regardless of quality.
 ## Developer sign-off (DCO)
 
 By contributing you certify the [Developer Certificate of Origin 1.1](https://developercertificate.org/).
-Sign your commits with `git commit -s` (adds a `Signed-off-by:` trailer). A
-CLA may replace or supplement DCO before 1.0; meaningful code contributions
-may be held until you've agreed to whichever is in force.
+Sign your commits with `git commit -s` (adds a `Signed-off-by:` trailer).
 
 ## License
 
-Contributions are accepted under **AGPL-3.0-only** (see `LICENSE`). Extension
-and plugin APIs are unstable until 1.0; there is no compatibility promise
-across `0.x` versions.
+Contributions are accepted under **AGPL-3.0-only** (see `LICENSE`).

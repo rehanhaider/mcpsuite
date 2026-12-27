@@ -8,8 +8,6 @@ For installation from source, see [PRODUCTION.md](PRODUCTION.md).
 - A 64-bit Linux host with an amd64 or arm64 processor.
 - Docker Engine with the Docker Compose plugin, and permission to run Docker.
 - `curl` to download the Compose file.
-- A published image. During pre-release, images may not yet be available.
-  See [RELEASING.md](RELEASING.md) for image publication details.
 - A Linux filesystem for the `./data` directory.
 
 ## Install
@@ -46,7 +44,7 @@ If you lose the code, use the owner recovery command below.
 
 Compose uses the latest stable release by default. To pin an exact published
 version, set `MCPSUITE_VERSION` in a `.env` file next to `docker-compose.yml`.
-For example, to pin `1.0.0` once it is published, add this line to `.env`:
+For example, to pin `1.0.0`, add this line to `.env`:
 
 ```dotenv
 MCPSUITE_VERSION=1.0.0

@@ -7,7 +7,7 @@ exposes it to AI agents over MCP. Security reports are taken seriously.
 
 - **Do not open a public issue for exploitable vulnerabilities.**
 - Report privately via GitHub Security Advisories ("Report a vulnerability")
-  on the repository once it is published, or contact the maintainer directly.
+  on the repository, or contact the maintainer directly.
 - Include: affected version/commit, reproduction steps, impact assessment,
   and any suggested fix.
 - You should get an acknowledgement within 7 days. Coordinated disclosure is
@@ -15,8 +15,8 @@ exposes it to AI agents over MCP. Security reports are taken seriously.
 
 ## Supported versions
 
-Pre-1.0, only the latest `0.x` release receives security fixes. There is no
-backporting during the `0.x` phase.
+Use the [latest stable release](https://github.com/rehanhaider/mcpsuite/releases/latest)
+to receive security fixes.
 
 ## Threat model notes for self-hosters
 
