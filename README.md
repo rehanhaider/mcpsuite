@@ -5,10 +5,8 @@ application and every MCP client use the same typed operation catalog, with
 role checks, scoped agent keys, approval gates for risky agent actions, and a
 shared audit trail.
 
-> **Pre-release:** the source is public; container images and a stable release
-> are not published yet. See [INSTALL.md](INSTALL.md) for Docker Compose
-> installation with published images and [PRODUCTION.md](PRODUCTION.md) for
-> installation from source.
+Install MCP Suite CRM with [Docker Compose](INSTALL.md) on Linux (amd64 or
+arm64), or follow the [source installation guide](PRODUCTION.md).
 
 ## What is included
 
@@ -35,9 +33,10 @@ mise exec -- make setup
 mise exec -- make dev
 ```
 
-Open <http://localhost:2222>. `/` redirects to `/login`. The first setup creates
-the SQLite database at `data/mcpsuite.db` and prints the initial owner credentials;
-change the password after signing in.
+The first setup creates the SQLite database at `data/mcpsuite.db` and prints
+the owner email and a one-time code. Use them at
+<http://localhost:2222/set-password> to choose your password, then sign in at
+<http://localhost:2222/login>.
 
 ## Run with Docker
 
@@ -46,7 +45,9 @@ owner recovery.
 
 ```sh
 docker compose pull
+docker compose run --rm --no-deps --user root mcpsuite chown node:node /data
 docker compose up -d
+docker compose logs mcpsuite
 ```
 
 One container, one process on `:2222`: the web app, the operation API, the
@@ -54,7 +55,7 @@ MCP endpoint for agents (`POST /mcp`) and `GET /healthz`. Persistent state
 lives in `./data`. Compose runs the published `rehanhaider/mcpsuite-crm` image, the latest
 stable release by default. To pin an exact release, put
 `MCPSUITE_VERSION=X.Y.Z` in a `.env` file next to `docker-compose.yml`, then
-run both commands again; they also update an unpinned install. See
+run `docker compose pull && docker compose up -d`. This also updates an unpinned install. See
 [PRODUCTION.md](PRODUCTION.md) for the standalone-MCP command override and
 reverse-proxy guidance.
 
