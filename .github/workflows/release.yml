@@ -28,6 +28,10 @@ permissions:
 
 env:
   COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+  # Image names must not be job outputs. They contain the Docker Hub username,
+  # which is a secret, and GitHub blanks any job output that contains a secret.
+  # Optional repo *variable* (not secret) DOCKERHUB_IMAGE overrides the name.
+  DOCKERHUB_IMAGE: docker.io/${{ vars.DOCKERHUB_IMAGE || 'rehanhaider/mcpsuite-crm' }}
 
 concurrency:
   group: release-${{ github.ref }}
@@ -43,8 +47,6 @@ jobs:
       version: ${{ steps.checks.outputs.version }}
       is_prerelease: ${{ steps.checks.outputs.is_prerelease }}
       dockerhub: ${{ steps.checks.outputs.dockerhub }}
-      ghcr_image: ${{ steps.checks.outputs.ghcr_image }}
-      dockerhub_image: ${{ steps.checks.outputs.dockerhub_image }}
     steps:
       - uses: actions/checkout@v4
 
@@ -53,9 +55,6 @@ jobs:
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-          # Optional repo *variable* (not secret): overrides the Docker Hub
-          # image name while the `mcpsuite` namespace is unclaimed.
-          DOCKERHUB_IMAGE_OVERRIDE: ${{ vars.DOCKERHUB_IMAGE }}
         run: |
           set -euo pipefail
 
@@ -91,16 +90,12 @@ jobs:
             IS_PRERELEASE=true
           fi
 
-          OWNER="${GITHUB_REPOSITORY_OWNER,,}"   # GHCR requires lowercase
-          GHCR_IMAGE="ghcr.io/${OWNER}/mcpsuite-crm"
-          DOCKERHUB_IMAGE="docker.io/${DOCKERHUB_IMAGE_OVERRIDE:-rehanhaider/mcpsuite-crm}"
+          GHCR_IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/mcpsuite-crm"   # GHCR requires lowercase
 
           {
             echo "version=$VERSION"
             echo "is_prerelease=$IS_PRERELEASE"
             echo "dockerhub=$DOCKERHUB"
-            echo "ghcr_image=$GHCR_IMAGE"
-            echo "dockerhub_image=$DOCKERHUB_IMAGE"
           } >> "$GITHUB_OUTPUT"
 
           {
@@ -158,10 +153,9 @@ jobs:
           VERSION: ${{ needs.preflight.outputs.version }}
           IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
           DOCKERHUB: ${{ needs.preflight.outputs.dockerhub }}
-          GHCR_IMAGE: ${{ needs.preflight.outputs.ghcr_image }}
-          DOCKERHUB_IMAGE: ${{ needs.preflight.outputs.dockerhub_image }}
         run: |
           set -euo pipefail
+          GHCR_IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/mcpsuite-crm"
           TAGS="${GHCR_IMAGE}:${VERSION}"
           if [[ "$IS_PRERELEASE" != "true" ]]; then
             TAGS="${TAGS},${GHCR_IMAGE}:latest"
@@ -241,11 +235,10 @@ jobs:
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
           DOCKERHUB: ${{ needs.preflight.outputs.dockerhub }}
-          GHCR_IMAGE: ${{ needs.preflight.outputs.ghcr_image }}
-          DOCKERHUB_IMAGE: ${{ needs.preflight.outputs.dockerhub_image }}
           DIGEST: ${{ needs.image.outputs.digest }}
         run: |
           set -euo pipefail
+          GHCR_IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/mcpsuite-crm"
           {
             echo "## Released $GITHUB_REF_NAME"
             echo ""
