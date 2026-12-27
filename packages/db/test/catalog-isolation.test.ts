@@ -11,11 +11,11 @@ import * as schema from "../src/schema.ts";
 import { createPorts } from "../src/repositories.ts";
 import { connectPg, createPgPorts, provisionPgWorkspace, type PgHandle } from "../src/pg/repositories.ts";
 import { initPgSchema } from "../src/pg/init.ts";
-import { authServices, csvServices } from "../src/services.ts";
+import { csvServices } from "../src/services.ts";
 import { dropTestDatabase, setTestRolePassword } from "./pg-test-support.ts";
 import { context, indistinguishable, isolationCases, noVictimData, ok, seed, SQL_TEXT, type CaseContext, type IsolationCase } from "./catalog-isolation-cases.ts";
 
-const catalog = buildCatalog({ auth: authServices, csv: csvServices });
+const catalog = buildCatalog({ csv: csvServices });
 const enabled = process.env.PG_TESTS === "1" && !!process.env.DATABASE_URL;
 
 it("isolation registry keys exactly equal live catalog keys", () => {

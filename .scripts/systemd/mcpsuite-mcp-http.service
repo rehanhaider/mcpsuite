@@ -1,5 +1,5 @@
 [Unit]
-Description=mcpsuite MCP HTTP server (agents connect via Bearer API key)
+Description=mcpsuite MCP HTTP server (OAuth access tokens; needs the web service)
 After=network-online.target
 # Stop retrying after 5 failed starts within 60 s: the unit then shows as
 # "failed" instead of crash-looping unnoticed (a Node ABI mismatch once
@@ -14,8 +14,9 @@ ExecStart=@REPO@/.scripts/mcp-http.sh
 Restart=on-failure
 RestartSec=3
 Environment=MCP_PORT=8765
-# Binds 127.0.0.1 only. Every request must send `Authorization: Bearer <key>`
-# with an API key created in Admin -> Agents.
+# Binds 127.0.0.1 only. Every request needs an OAuth access token. The web
+# service issues those, so a reverse proxy must serve both under one address,
+# with the same MCPSUITE_BASE_URL. See "Put it behind HTTPS" in PRODUCTION.md.
 
 [Install]
 WantedBy=default.target

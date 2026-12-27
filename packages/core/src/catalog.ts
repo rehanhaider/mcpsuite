@@ -23,12 +23,11 @@ import { customFieldOps, savedViewOps, tagOps } from "./operations/meta-ops.ts";
 import { listOps } from "./operations/list-ops.ts";
 import { approvalOps, zApproveInput } from "./operations/approval-ops.ts";
 import { bulkOps } from "./operations/bulk-ops.ts";
-import { buildAdminOps, type AuthServices } from "./operations/admin-ops.ts";
+import { buildAdminOps } from "./operations/admin-ops.ts";
 import { buildDataOps, type CsvServices } from "./operations/data-ops.ts";
 import { audit, found } from "./operations/helpers.ts";
 
 export interface CatalogDeps {
-  auth: AuthServices;
   csv: CsvServices;
 }
 
@@ -70,7 +69,7 @@ export function buildCatalog(deps: CatalogDeps): Catalog {
     ...savedViewOps,
     ...approvalOps,
     ...bulkOps,
-    ...buildAdminOps(deps.auth),
+    ...buildAdminOps(),
     ...buildDataOps(deps.csv),
   ] as OperationDef[];
 

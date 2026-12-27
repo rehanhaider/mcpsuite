@@ -3,6 +3,7 @@
  * operations, authorization, approval gating, optimistic concurrency,
  * denormalizations, and the audit trail.
  */
+import { createHash, randomBytes } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
@@ -13,6 +14,7 @@ import {
   runOperation,
   systemContext,
   type Catalog,
+  type McpScope,
   type OpResult,
   type Ports,
   type RequestContext,
@@ -20,10 +22,10 @@ import {
 import { initSchema, type Db } from "../src/connection.ts";
 import * as schema from "../src/schema.ts";
 import { createPorts } from "../src/repositories.ts";
-import { createSession, resolveMcpToken, resolveSession } from "../src/auth.ts";
+import { createSession, resolveMcpGrant, resolveSession } from "../src/auth.ts";
 import { resolveWorkspaceAccess } from "../src/hosting-access.ts";
 import { bootstrap } from "../src/bootstrap.ts";
-import { authServices, csvServices } from "../src/services.ts";
+import { csvServices } from "../src/services.ts";
 import { withTransaction } from "../src/sqlite-tx.ts";
 
 let db: Db;
@@ -65,6 +67,22 @@ function agentCtx(overrides: Partial<RequestContext> = {}): RequestContext {
   };
 }
 
+/** `ctx` as the OAuth consent flow supplies it, with the grant the new agent belongs to. */
+function consenting(ctx: RequestContext): RequestContext & { mcpGrantHash: string } {
+  return { ...ctx, mcpGrantHash: randomBytes(32).toString("hex") };
+}
+
+/** A stored agent holding scopes no consent can grant, to test the live clamps. */
+function storedAgent(ctx: RequestContext, scopes: McpScope[]) {
+  return ports.mcpClients.create({
+    name: "Stored bot",
+    tokenHash: randomBytes(32).toString("hex"),
+    scopes,
+    trust: "review_risky_actions",
+    createdByUserId: ctx.userId,
+  });
+}
+
 /**
  * Flip a user's lifecycle status directly, simulating the auth-side setup
  * completion (or first-run pending owner). The activation flow itself belongs
@@ -82,7 +100,7 @@ beforeEach(() => {
   // Bootstrap creates the owner PENDING; catalog tests act as the owner, so
   // simulate the completed /set-password + first-login activation.
   setUserStatus(ownerUserId, "active");
-  catalog = buildCatalog({ auth: authServices, csv: csvServices });
+  catalog = buildCatalog({ csv: csvServices });
   ports = createPorts(db, workspaceId);
   owner = { ...systemContext(workspaceId), actorType: "human", userId: ownerUserId, surface: "web" };
 });
@@ -197,7 +215,7 @@ describe("audit before/after values (#44)", () => {
     setUserStatus(created.user.id, "active");
     const member: RequestContext = { ...owner, userId: created.user.id, role: "member" };
     createSession(db, created.user.id);
-    await ok(run(member, "mcpClient.create", { name: "Sam bot", scopes: ["read", "write"] }));
+    await ok(run(consenting(member), "mcpClient.create", { name: "Sam bot", scopes: ["read", "write"] }));
     const updated = await ok(run(owner, "user.update", { id: created.user.id, disabled: true }));
     const events = await ok(run(owner, "audit.list", { operation: "user.update", entityId: created.user.id }));
     expect(events.items[0].meta.changes.disabledAt).toEqual({ before: null, after: updated.disabledAt });
@@ -1538,11 +1556,22 @@ describe("admin", () => {
     const updated = await ok(run(owner, "user.update", { id: created.user.id, role: "admin" }));
     expect(updated.role).toBe("admin");
 
-    const client = await ok(run(owner, "mcpClient.create", { name: "Claude", scopes: ["read", "write"], trust: "trusted_agent" }));
-    expect(client.token).toMatch(/^mcpsuite_/);
+    const consent = consenting(owner);
+    const connected = await ok(run(consent, "mcpClient.create", { name: "Claude", scopes: ["read", "write"] }));
+    expect(Object.keys(connected)).toEqual(["client"]);
+    expect(connected.client).toMatchObject({ name: "Claude", scopes: ["read", "write"], trust: "review_risky_actions", createdByUserId: ownerUserId });
+    // The grant reference stays server-side: not in the result, the list or the audit trail.
+    const visible = [connected, await ok(run(owner, "mcpClient.list")), await ok(run(owner, "audit.list", { operation: "mcpClient.create" }))];
+    expect(visible[2].items).toHaveLength(1);
+    expect(JSON.stringify(visible)).not.toContain(consent.mcpGrantHash);
+    expect(db.$client.prepare("SELECT token_hash, token_prefix FROM mcp_clients").all()).toEqual([
+      { token_hash: consent.mcpGrantHash, token_prefix: "oauth" },
+    ]);
+    expect(resolveMcpGrant(db, consent.mcpGrantHash)!.clientId).toBe(connected.client.id);
 
-    const revoked = await ok(run(owner, "mcpClient.revoke", { id: client.client.id }));
+    const revoked = await ok(run(owner, "mcpClient.revoke", { id: connected.client.id }));
     expect(revoked.revokedAt).toBeTruthy();
+    expect(resolveMcpGrant(db, consent.mcpGrantHash)).toBeNull();
   });
 
   it("member cannot run admin-only ops", async () => {
@@ -1567,23 +1596,70 @@ describe("agent authority mirrors the owning user", () => {
     return humanCtx(created.user.id, role);
   }
 
-  it("caps grantable scopes by the creator's role", async () => {
+  it("creates agents only from an OAuth consent", async () => {
     const member = await createUser("member");
-    const denied = await run(member, "mcpClient.create", { name: "Escalator", scopes: ["read", "write", "admin"] });
-    expect(denied.status).toBe("error");
-    expect((denied as any).error.code).toBe("forbidden");
-
-    const allowed = await run(member, "mcpClient.create", { name: "Helper", scopes: ["read", "write", "approvals"] });
-    expect(allowed.status).toBe("ok");
-
-    const full = await run(owner, "mcpClient.create", { name: "Ops bot", scopes: ["read", "write", "admin", "approvals"] });
-    expect(full.status).toBe("ok");
+    const input = { name: "Manual", scopes: ["read"] };
+    const mcpGrantHash = createHash("sha256").update("grant").digest("hex");
+    const refused: Array<[RequestContext, Record<string, unknown>]> = [
+      [owner, input],
+      // The reference comes from trusted context; input cannot supply it.
+      [owner, { ...input, mcpGrantHash, tokenHash: mcpGrantHash, mcpCredential: "oauth" }],
+      [{ ...owner, mcpGrantHash: "" }, input],
+      [{ ...owner, mcpGrantHash: mcpGrantHash.toUpperCase() }, input],
+      [{ ...owner, mcpGrantHash: `${mcpGrantHash}0` }, input],
+      [{ ...owner, mcpGrantHash: `${mcpGrantHash}\n` }, input],
+      [{ ...owner, mcpGrantHash, surface: "api" }, input],
+      [{ ...owner, mcpGrantHash, userId: null }, input],
+      [{ ...owner, mcpGrantHash, actorType: "system" }, input],
+      [{ ...member, mcpGrantHash, role: "viewer" }, input],
+      [agentCtx({ mcpGrantHash, userId: ownerUserId, role: "owner", scopes: ["admin"], trust: "fully_authorized_agent" }), input],
+      [agentCtx({ mcpGrantHash, userId: ownerUserId, role: "owner", scopes: ["admin"], surface: "web" }), input],
+    ];
+    for (const [ctx, value] of refused) {
+      expect(await run(ctx, "mcpClient.create", value)).toMatchObject({ status: "error", error: { code: "forbidden" } });
+    }
+    expect(await ports.mcpClients.list()).toEqual([]);
+    // Agents are refused outright, not queued for an approval that cannot succeed.
+    expect(await ok(run(owner, "pendingAction.list"))).toEqual([]);
+    expect(catalog.get("mcpClient.create")!.mcpExpose).toBe(false);
   });
 
-  it("members only see and manage their own clients; updates respect the owner's cap", async () => {
+  it("an approval cannot create an agent", async () => {
+    const pending = await ports.pendingActions.create({
+      operation: "mcpClient.create", input: { name: "Queued", scopes: ["read"] },
+      preview: null, riskCategory: "admin", actor: actorStamp(agentCtx()),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    expect(await run(owner, "pendingAction.approve", { id: pending.id })).toMatchObject({ status: "error", error: { code: "forbidden" } });
+    expect(await ports.mcpClients.list()).toEqual([]);
+  });
+
+  it("a consent grants read and write at most, always with review of risky actions", async () => {
     const member = await createUser("member");
-    const ownerClient = await ok(run(owner, "mcpClient.create", { name: "Owner bot", scopes: ["read", "write", "admin"] }));
-    const memberClient = await ok(run(member, "mcpClient.create", { name: "Member bot", scopes: ["read", "write"] }));
+    for (const ctx of [owner, member]) {
+      for (const input of [
+        { scopes: ["read", "write", "admin"] },
+        { scopes: ["approvals"] },
+        { scopes: [] },
+        { scopes: ["read"], trust: "trusted_agent" },
+        { scopes: ["read"], trust: "fully_authorized_agent" },
+      ]) {
+        const denied = await run(consenting(ctx), "mcpClient.create", { name: "Escalator", ...input });
+        expect(denied).toMatchObject({ status: "error", error: { code: "validation" } });
+      }
+    }
+    expect(await ports.mcpClients.list()).toEqual([]);
+    for (const scopes of [["read"], ["write"], ["read", "write"]]) {
+      expect((await ok(run(consenting(member), "mcpClient.create", { name: "Helper", scopes }))).client).toMatchObject({
+        scopes, trust: "review_risky_actions", createdByUserId: member.userId,
+      });
+    }
+  });
+
+  it("members only see and manage their own clients", async () => {
+    const member = await createUser("member");
+    const ownerClient = await ok(run(consenting(owner), "mcpClient.create", { name: "Owner bot", scopes: ["read", "write"] }));
+    const memberClient = await ok(run(consenting(member), "mcpClient.create", { name: "Member bot", scopes: ["read", "write"] }));
 
     const memberList = await ok<any[]>(run(member, "mcpClient.list", {}));
     expect(memberList.map((c) => c.id)).toEqual([memberClient.client.id]);
@@ -1591,30 +1667,56 @@ describe("agent authority mirrors the owning user", () => {
 
     expect((await run(member, "mcpClient.revoke", { id: ownerClient.client.id })).status).toBe("error");
     expect((await run(member, "mcpClient.update", { id: ownerClient.client.id, name: "hijacked" })).status).toBe("error");
-    expect((await run(member, "mcpClient.update", { id: memberClient.client.id, scopes: ["read", "write", "admin"] })).status).toBe("error");
 
-    // Admins manage anyone's client but cannot push scopes past the owner's role.
+    // Admins manage anyone's client.
     expect((await run(owner, "mcpClient.update", { id: memberClient.client.id, name: "renamed" })).status).toBe("ok");
-    expect((await run(owner, "mcpClient.update", { id: memberClient.client.id, scopes: ["read", "admin"] })).status).toBe("error");
   });
 
-  it("resolves tokens with the creator's current role and clamps scopes on demotion; disabled creator kills the key", async () => {
-    const admin = await createUser("admin");
-    const created = await ok(run(admin, "mcpClient.create", { name: "Admin bot", scopes: ["read", "write", "admin", "approvals"] }));
+  it("updates narrow scopes for good and never widen a consent or raise trust", async () => {
+    const consent = consenting(owner);
+    const { client } = await ok(run(consent, "mcpClient.create", { name: "Bot", scopes: ["read", "write"] }));
+    const update = (patch: Record<string, unknown>) => run(owner, "mcpClient.update", { id: client.id, ...patch });
 
-    let resolved = resolveMcpToken(db, created.token);
+    // The owner could grant these scopes; the consent did not.
+    for (const scopes of [["read", "write", "admin"], ["read", "approvals"]]) {
+      expect(await update({ scopes })).toMatchObject({ status: "error", error: { code: "forbidden" } });
+    }
+    for (const trust of ["trusted_agent", "fully_authorized_agent"]) {
+      expect(await update({ name: "Raised", trust })).toMatchObject({ status: "error", error: { code: "validation" } });
+    }
+    expect(resolveMcpGrant(db, consent.mcpGrantHash)).toMatchObject({ name: "Bot", scopes: ["read", "write"], trust: "review_risky_actions" });
+
+    await ok(update({ name: "Reader", scopes: ["read"], trust: "review_risky_actions" }));
+    expect(resolveMcpGrant(db, consent.mcpGrantHash)).toMatchObject({ name: "Reader", scopes: ["read"] });
+    expect(await update({ scopes: ["read", "write"] })).toMatchObject({ status: "error", error: { code: "forbidden" } });
+    expect(resolveMcpGrant(db, consent.mcpGrantHash)!.scopes).toEqual(["read"]);
+  });
+
+  it("updates stay capped by the creator's current role", async () => {
+    const admin = await createUser("admin");
+    const client = await storedAgent(admin, ["read", "admin"]);
+    await ok(run(owner, "user.update", { id: admin.userId!, role: "member" }));
+    expect(await run(owner, "mcpClient.update", { id: client.id, scopes: ["admin"] })).toMatchObject({ status: "error", error: { code: "forbidden" } });
+  });
+
+  it("resolves grants with the creator's current role and clamps scopes on demotion; disabled creator ends the grant", async () => {
+    const admin = await createUser("admin");
+    const { id } = await storedAgent(admin, ["read", "write", "admin", "approvals"]);
+    const { hash } = db.$client.prepare("SELECT token_hash AS hash FROM mcp_clients WHERE id = ?").get(id) as { hash: string };
+
+    let resolved = resolveMcpGrant(db, hash);
     expect(resolved).not.toBeNull();
     expect(resolved!.role).toBe("admin");
     expect(resolved!.userId).toBe(admin.userId);
     expect(resolved!.scopes).toContain("admin");
 
     await ok(run(owner, "user.update", { id: admin.userId!, role: "member" }));
-    resolved = resolveMcpToken(db, created.token);
+    resolved = resolveMcpGrant(db, hash);
     expect(resolved!.role).toBe("member");
     expect(resolved!.scopes.sort()).toEqual(["approvals", "read", "write"]);
 
     await ok(run(owner, "user.update", { id: admin.userId!, disabled: true }));
-    expect(resolveMcpToken(db, created.token)).toBeNull();
+    expect(resolveMcpGrant(db, hash)).toBeNull();
   });
 
   it("pendingAction.cancel lets a member cancel only their own agent's requests", async () => {
@@ -1690,20 +1792,21 @@ describe("agent authority mirrors the owning user", () => {
 });
 
 describe("disable revokes everything; re-enable restores nothing", () => {
-  async function memberWithSessionAndAgent(): Promise<{ userId: string; sessionToken: string; mcpToken: string; clientId: string }> {
+  async function memberWithSessionAndAgent(): Promise<{ userId: string; sessionToken: string; grantHash: string; clientId: string }> {
     const created = await ok(run(owner, "user.create", { name: "Dee", email: "dee@example.com", role: "member" }));
     const userId = created.user.id as string;
     setUserStatus(userId, "active"); // simulate completed setup
     const memberCtx: RequestContext = { ...owner, userId, role: "member" };
     const session = createSession(db, userId);
-    const client = await ok(run(memberCtx, "mcpClient.create", { name: "Dee bot", scopes: ["read", "write"] }));
-    return { userId, sessionToken: session.token, mcpToken: client.token, clientId: client.client.id };
+    const consent = consenting(memberCtx);
+    const { client } = await ok(run(consent, "mcpClient.create", { name: "Dee bot", scopes: ["read", "write"] }));
+    return { userId, sessionToken: session.token, grantHash: consent.mcpGrantHash, clientId: client.id };
   }
 
   it("disabling deletes all sessions and revokes all MCP clients; re-enable brings nothing back", async () => {
-    const { userId, sessionToken, mcpToken, clientId } = await memberWithSessionAndAgent();
+    const { userId, sessionToken, grantHash, clientId } = await memberWithSessionAndAgent();
     expect(resolveSession(db, sessionToken)).not.toBeNull();
-    expect(resolveMcpToken(db, mcpToken)).not.toBeNull();
+    expect(resolveMcpGrant(db, grantHash)).not.toBeNull();
 
     await ok(run(owner, "user.update", { id: userId, disabled: true }));
 
@@ -1712,8 +1815,8 @@ describe("disable revokes everything; re-enable restores nothing", () => {
     expect(sessionRows.n).toBe(0);
     expect(resolveSession(db, sessionToken)).toBeNull();
 
-    // MCP clients are revoked (flagged, not deleted) and the key is unusable.
-    expect(resolveMcpToken(db, mcpToken)).toBeNull();
+    // MCP clients are revoked (flagged, not deleted) and the grant is unusable.
+    expect(resolveMcpGrant(db, grantHash)).toBeNull();
     const clients = await ok<any[]>(run(owner, "mcpClient.list", {}));
     const revoked = clients.find((c) => c.id === clientId);
     expect(revoked).toBeTruthy();
@@ -1723,7 +1826,7 @@ describe("disable revokes everything; re-enable restores nothing", () => {
     await ok(run(owner, "user.update", { id: userId, disabled: false }));
     expect((db.$client.prepare("SELECT COUNT(*) n FROM sessions WHERE user_id = ?").get(userId) as { n: number }).n).toBe(0);
     expect(resolveSession(db, sessionToken)).toBeNull();
-    expect(resolveMcpToken(db, mcpToken)).toBeNull();
+    expect(resolveMcpGrant(db, grantHash)).toBeNull();
     expect((await ok<any[]>(run(owner, "mcpClient.list", {}))).find((c) => c.id === clientId).revokedAt).toBeTruthy();
   });
 
@@ -1806,7 +1909,7 @@ describe("user lifecycle: setup codes, deletion, ownership (docs/issues/0022)", 
     expect((await run(owner, "user.resetPassword", { id: ownerUserId })).status).toBe("ok");
   });
 
-  it("user.delete removes login, sessions and MCP keys; audit records counts but no name/email", async () => {
+  it("user.delete removes login, sessions and MCP clients; audit records counts but no name/email", async () => {
     const ownerDel = await run(owner, "user.delete", { id: ownerUserId });
     expect(ownerDel.status).toBe("error"); // the owner is never deletable
     expect((ownerDel as any).error.code).toBe("validation");
@@ -1815,8 +1918,9 @@ describe("user lifecycle: setup codes, deletion, ownership (docs/issues/0022)", 
     setUserStatus(created.user.id, "active");
     const memberCtx: RequestContext = { ...owner, userId: created.user.id, role: "member" };
     const session = createSession(db, created.user.id);
-    const client = await ok(run(memberCtx, "mcpClient.create", { name: "Doomed bot", scopes: ["read", "write"] }));
-    expect(resolveMcpToken(db, client.token)).not.toBeNull();
+    const consent = consenting(memberCtx);
+    await ok(run(consent, "mcpClient.create", { name: "Doomed bot", scopes: ["read", "write"] }));
+    expect(resolveMcpGrant(db, consent.mcpGrantHash)).not.toBeNull();
 
     const del = await ok(run(owner, "user.delete", { id: created.user.id }));
     expect(del.deleted).toBe(true);
@@ -1825,7 +1929,7 @@ describe("user lifecycle: setup codes, deletion, ownership (docs/issues/0022)", 
 
     // Observable cascade: nothing resolves, nothing remains, user is gone.
     expect(resolveSession(db, session.token)).toBeNull();
-    expect(resolveMcpToken(db, client.token)).toBeNull();
+    expect(resolveMcpGrant(db, consent.mcpGrantHash)).toBeNull();
     const sessionRows = db.$client.prepare("SELECT COUNT(*) n FROM sessions WHERE user_id = ?").get(created.user.id) as { n: number };
     expect(sessionRows.n).toBe(0);
     expect((await ok<any[]>(run(owner, "user.list"))).some((u) => u.id === created.user.id)).toBe(false);

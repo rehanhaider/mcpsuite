@@ -23,10 +23,10 @@ afterAll(() => {
 });
 
 describe("sign-in to MCP, end to end — SQLite", () => {
-  it("setup code → sign in → /api/me → /api/ops → API key → MCP tool", async () => {
+  it("setup code → sign in → /api/me → /api/ops → OAuth → MCP tool", async () => {
     const { bootstrapResult } = getRuntime();
     await runSignInToMcpFlow({
-      email: bootstrapResult.ownerEmail,
+      email: bootstrapResult.ownerEmail!,
       setupCode: bootstrapResult.ownerSetupCode!,
       workspaceId: bootstrapResult.workspaceId,
     });

@@ -1,253 +1,164 @@
 # Connecting agents over MCP
 
-mcpsuite exposes its whole operation catalog (~120 ops) as MCP tools. Every
-connection authenticates with an **mcpsuite API key** created in the web UI. The
-fastest path is the one the app gives you: **Admin → Agents → New agent client**
-shows the key once, with a paste-ready setup snippet for your client that
-already has the key filled in. Copy the block, paste it into your client's
-config, done — **no shell environment variables required**.
+mcpsuite exposes its operation catalog (~120 ops) as MCP tools at one address,
+`/mcp`. Apps connect over HTTP, and you approve each one by signing in to the CRM
+in your browser. This is the only way to connect, on your own computer and on a
+public server. There are no keys to create or paste, and there is no anonymous
+access.
 
-MCP authentication currently uses API keys; there is **no keyless mode**.
-Every key is hashed at rest (SHA-256), scoped, and revocable.
+For the terms used here, see the [glossary](glossary.md). For the reasons behind
+this design, see the [authorization decision record](adr/0003-mcp-authorization.md).
 
-Throughout this guide the placeholder `mcpsuite_YOUR_KEY` marks where your real key
-goes (the app inlines the actual key for you). The endpoint is
-`http://localhost:2222/mcp` on the machine running mcpsuite; substitute the host if
-you're connecting from elsewhere.
+## What your app needs
 
-## Create an API key
+The app must support:
 
-Web UI → **Admin → Agents → New agent client**. An agent client belongs to
-the user who creates it and **acts on their behalf**: its role is the
-creator's *current* role, evaluated on every request, and its scopes are
-capped by what that role can grant (members: `read`/`write`/`approvals`;
-admins add `admin`). Demoting or disabling the creator instantly downgrades
-or kills the key. Choose:
+- remote MCP servers over HTTP
+- OAuth with a [Client ID Metadata Document](auth-api.md#client-id), which is a
+  public file that describes the app
 
-- **Scopes** — what the key may touch: `read`, `write`, `admin` (workspace
-  config ops), `approvals` (follow/act on the approval queue; approving
-  requires an admin-owned agent, and never the agent's own pending actions).
-- **Trust profile** — what happens when the agent calls a risky op
-  (`destructive`/`bulk`/`config`/…):
-  - `review_risky_actions` (default) — risky ops return `pending_approval`
-    and wait in the Approvals page for a human.
-  - `trusted_agent` — bulk/data/config run directly; destructive and admin
-    ops still queue for approval.
-  - `fully_authorized_agent` — everything within the owner's own permissions
-    runs directly.
+Not every MCP app supports both. Check the app's own documentation. The CRM does
+not offer dynamic client registration, client secrets or a local (stdio) server
+for apps that need those.
 
-The key (`mcpsuite_…`) is shown **once**; store it in the agent's config. Keys are
-hashed at rest, show last-used time, and can be revoked instantly from the same
-page. Rotation = create a new client, revoke the old one.
+## Choose the address
 
-## Connect your client
+| Where the app runs | Address to use |
+| --- | --- |
+| On the same computer as the CRM | `http://localhost:2222/mcp` |
+| On another computer or in the cloud | `https://crm.example.com/mcp`, with your own domain |
 
-Pick your client, drop the key into the snippet, and paste it into the config.
-Each block below is complete on its own — nothing to export first.
+The first address needs no setup. For the second, put the CRM
+[behind HTTPS](../PRODUCTION.md#put-it-behind-https) and
+[set `MCPSUITE_BASE_URL`](../PRODUCTION.md#set-the-public-address). Plain HTTP on
+a local network address, such as `http://192.168.1.10:2222`, does not work.
 
-### Claude Code
+Once `MCPSUITE_BASE_URL` is set, use that address everywhere, including on the
+server itself.
 
-One command registers this CRM as an HTTP MCP server:
+## Connect with OAuth
 
-```sh
-claude mcp add --transport http mcpsuite-crm http://localhost:2222/mcp \
-  --header "Authorization: Bearer mcpsuite_YOUR_KEY"
-```
+1. In the CRM, open **Agents** and copy the address under **Connect an app**.
+2. Add it to your app as a remote (HTTP) MCP server. Do not add an
+   `Authorization` header.
+3. Start the connection. Your browser opens the CRM. Sign in as a member, admin
+   or owner.
+4. Check the app name, its website, where it returns you and the access it wants.
+   Choose **Allow** or **Cancel**.
 
-### Cursor
+The app chooses its own name, so allow it only if you just started the
+connection.
 
-Add to `.cursor/mcp.json` (project) or the global MCP settings:
+Many apps keep MCP servers in a JSON file. This repository's own `.mcp.json` is
+an example:
 
 ```json
 {
   "mcpServers": {
     "mcpsuite-crm": {
-      "url": "http://localhost:2222/mcp",
-      "headers": { "Authorization": "Bearer mcpsuite_YOUR_KEY" }
+      "type": "http",
+      "url": "http://localhost:2222/mcp"
     }
   }
 }
 ```
 
-### Codex (CLI / IDE / desktop app)
+## What the agent may do
 
-Codex CLI, the IDE extension, and the desktop app all share
-`~/.codex/config.toml`. Point it at the HTTP endpoint and pass the key as a
-static header — Codex sends `http_headers` with every request, so nothing needs
-to be in the environment:
+Allow creates an agent on the **Agents** page, named after the app and its
+website, such as "Codex (chatgpt.com)". It acts for you, with these limits:
 
-```toml
-[mcp_servers.mcpsuite-crm]
-url = "http://localhost:2222/mcp"
-http_headers = { "Authorization" = "Bearer mcpsuite_YOUR_KEY" }
-```
+- It has `read`, `write` or both, as shown when you chose Allow.
+- It never has more access than your current role. For example, if you become a
+  viewer, it can only read.
+- Risky operations, such as deletes, bulk changes and exports, wait on the
+  **Approvals** page until a person reviews them. No setting turns this off.
+- It cannot approve or reject requests, or use tools that need the `admin` or
+  `approvals` scope. Those tools return `forbidden`.
 
-> **Codex cloud / ChatGPT-hosted sessions cannot reach localhost.** Those
-> sessions run in an isolated container with no route back to your machine, so
-> the settings-UI connector toggle saves but the runtime never connects. Custom
-> local MCP only works with Codex running **locally** (CLI / IDE / desktop app).
-> To use it from a cloud session you'd have to expose `:2222` over a tunnel
-> (e.g. tailscale or cloudflared) and point the connector at that URL instead.
+An agent's access can be reduced but not increased. If an agent has both `read`
+and `write`, choose **Remove write** or **Remove read** on its card on the
+**Agents** page, then confirm. The change takes effect at once. You can do this
+for your own agents. Admins and owners can do it for anyone's. The page offers
+only changes that the agent owner's current role allows. For example, if the
+owner is now a viewer, only **Remove write** appears. To remove the last
+permission, choose **Revoke**. To give an app more access, revoke it and connect
+it again.
 
-### Claude Desktop / other stdio-only clients
+## Disconnect an app
 
-Clients that only speak stdio bridge to the HTTP server with `mcp-remote`. Paste
-this into the `mcpServers` block of `claude_desktop_config.json`:
+Open **Agents** and choose **Revoke**. Access stops at once. You can revoke your
+own agents. Admins and owners can revoke anyone's.
 
-```json
-{
-  "mcpServers": {
-    "mcpsuite-crm": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "mcp-remote",
-        "http://localhost:2222/mcp",
-        "--allow-http",
-        "--header",
-        "Authorization: Bearer mcpsuite_YOUR_KEY"
-      ]
-    }
-  }
-}
-```
+Each time you choose Allow, the CRM creates a new agent, so revoke the old one if
+you connect the same app again.
 
-### Anything else / debugging
+## What the agent gets
 
-Any HTTP client works. List the tools to confirm the key:
+- **Tools**: every catalog op with `mcpExpose` — `company.create` becomes
+  `company_create`, etc. Authorization (role floor + scope), zod validation,
+  risk gating, and audit logging use the same catalog and the same rules as the
+  web UI.
+- **Resources**: `mcpsuite://catalog`, `mcpsuite://pipelines`, `mcpsuite://views`
+  and `mcpsuite://context/{type}/{id}`. `mcpsuite://approvals/pending` is also
+  listed, but it needs the `approvals` scope, which agents do not have.
 
-```sh
-curl -X POST http://localhost:2222/mcp \
-  -H "Authorization: Bearer mcpsuite_YOUR_KEY" \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json, text/event-stream" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
-```
+### Risky operations
+
+A risky call does not run. It is stored with its input and runs only if a person
+approves it. What the app gets back depends on the app:
+
+- **With approval tasks.** An app that includes `io.modelcontextprotocol/tasks` in
+  the per-call client capabilities gets a task. It polls `tasks/get` for a link to
+  the request on the Approvals page, and later for the result. If the request is
+  rejected, the result includes the reviewer's note.
+- **Without them.** The app gets a normal result with `pendingApproval: true`. It
+  cannot look up the outcome, so check the Approvals page.
+
+`tasks/get`, `tasks/update` and `tasks/cancel` work only for requests made by the
+same agent, and need no particular scope. For example, a `read` agent can poll and
+cancel its own export request. `tasks/update` only acknowledges the link. It never
+approves or rejects. An agent with `write` can also cancel its own request with
+`pendingAction_cancel`.
 
 ## The HTTP endpoint
 
 MCP is served by the product process itself: `POST /mcp` on the web port
 (`http://localhost:2222/mcp` by default, `docker compose up -d` included) —
 streamable HTTP, stateless, no SSE sessions. Health check: `GET /healthz`.
-Every request must carry `Authorization: Bearer <key>`; a missing/invalid key
-returns `401`.
+Every request must carry `Authorization: Bearer <access token>`, which the app
+gets when you choose Allow. A missing or invalid token returns `401`.
 
-A standalone MCP-only server still exists for split deployments and dev
-(`make mcp-http`, port `MCP_PORT` default 8765, binds `127.0.0.1` unless
-`MCP_HOST=0.0.0.0`); it serves the same endpoint with the same auth.
+Larger deployments can run MCP in its own process (`make mcp-http`). It does not
+serve the sign-in pages, so apps cannot connect to its port directly. See
+[Put it behind HTTPS](../PRODUCTION.md#put-it-behind-https).
+
+Client developers can find the addresses and rules in the
+[MCP OAuth reference](auth-api.md#mcp-oauth).
 
 ## Troubleshooting
 
-"Enabled but no tools show up" — work down this list:
-
-- **Cloud vs local.** Codex cloud / ChatGPT web can't reach localhost (see
-  above). Run the client locally, or expose `:2222` over a tunnel.
-- **Key actually in the config.** The snippets above put the key directly in the
-  client's config file / command. Make sure you replaced `mcpsuite_YOUR_KEY` with
-  the real key and that the client reloaded its config.
-- **Curl the endpoint** to isolate server vs client — a `200` with a tool list
-  means the key and server are fine and the problem is the client's config:
-
-  ```sh
-  curl -X POST http://localhost:2222/mcp \
-    -H "Authorization: Bearer mcpsuite_YOUR_KEY" \
-    -H "Content-Type: application/json" \
-    -H "Accept: application/json, text/event-stream" \
-    -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
-  ```
-
-  `401` = missing/invalid key; connection refused = the product isn't running
-  on that port.
-- **Env-var setups only:** if you're using one of the advanced env-var flows
-  below, confirm `MCPSUITE_API_KEY` is present in the *shell that launches the
-  client* — GUI apps often don't inherit interactive-shell exports.
-
-## What the agent gets
-
-- **Tools**: every catalog op with `mcpExpose` — `company.create` becomes
-  `company_create`, etc. Authorization (role floor + scope), zod validation,
-  risk gating, and audit logging are identical to the web UI: same catalog,
-  same rules.
-- **Resources**: `mcpsuite://catalog`, `mcpsuite://pipelines`, `mcpsuite://views`,
-  `mcpsuite://approvals/pending`, `mcpsuite://context/{type}/{id}`.
-- Rejected approvals carry the human's note back to the agent; pending ones
-  execute with the stored input when approved.
-- `pendingAction_list` and `mcpsuite://approvals/pending` leave out a stored
-  `input`, `preview` or `result` above 4 KB, such as an import or export CSV.
-  The field is then `null` and `inputOmittedBytes`, `previewOmittedBytes` or
-  `resultOmittedBytes` gives its size in bytes; these are `null` when nothing
-  was left out. `pendingAction_get` returns the full values.
-- HTTP clients that include `io.modelcontextprotocol/tasks` in the per-call
-  client capabilities receive a task handle for approval-gated tool calls.
-  Poll `tasks/get` for a link to the specific action in the web Approvals page
-  and later for the tool result. `tasks/update` only acknowledges the link;
-  approval or rejection still happens in the web UI. Clients without the
-  extension keep the existing `pendingApproval` tool result.
-
-## Advanced: env-var setups (developing in this repo)
-
-The key-in-config snippets above are the recommended path. If you're hacking on
-mcpsuite itself, the repo also ships env-var-driven wiring that reads the key from
-`MCPSUITE_API_KEY` (exported in the shell, or persisted to a gitignored
-`data/mcp.env` file as `MCPSUITE_API_KEY=mcpsuite_…`). These keep the key out of your
-committed config but require the variable to be present in the environment that
-launches the agent.
-
-### Bundled stdio launcher (Claude Code in this repo)
-
-The repo's `.mcp.json` already wires Claude Code — it runs the stdio launcher
-and passes the key straight through from the environment:
-
-```json
-{
-  "mcpServers": {
-    "mcpsuite-crm": {
-      "command": "bash",
-      "args": [".scripts/mcp-stdio.sh"],
-      "env": { "MCPSUITE_API_KEY": "${MCPSUITE_API_KEY}" }
-    }
-  }
-}
-```
-
-- Export `MCPSUITE_API_KEY` in the shell, or drop it into `data/mcp.env` —
-  `.scripts/mcp-stdio.sh` sources that file when the var isn't already set. No
-  key → the server prints a clear error and exits non-zero.
-- Scopes and trust profile come from the client record, exactly like HTTP.
-- The launcher cd's to the repo and runs through mise, so `DB_PATH` always
-  points at `data/mcpsuite.db`.
-
-### Codex with an env-var token
-
-Instead of the static `http_headers` above, Codex can read the bearer token
-from an environment variable:
-
-```toml
-[mcp_servers.mcpsuite-crm]
-url = "http://localhost:2222/mcp"
-bearer_token_env_var = "MCPSUITE_API_KEY"
-```
-
-`MCPSUITE_API_KEY` must be set in the environment that launches Codex. The CLI can
-write the entry for you:
+Start by calling the address without a token:
 
 ```sh
-codex mcp add mcpsuite-crm --url http://localhost:2222/mcp \
-  --bearer-token-env-var MCPSUITE_API_KEY
-# verify: codex mcp list  /  codex mcp get mcpsuite-crm
+curl -i -X POST http://localhost:2222/mcp
 ```
 
-Older Codex versions silently ignore `url` servers unless the RMCP client is
-enabled — add `[features] rmcp_client = true` (the legacy name is
-`experimental_use_rmcp_client = true`) to `config.toml`.
+| Result | Meaning |
+| --- | --- |
+| `401` with a `WWW-Authenticate` header | The CRM is ready. Check the app's settings |
+| `401` without that header | OAuth is off for this address. [Set `MCPSUITE_BASE_URL`](../PRODUCTION.md#set-the-public-address) |
+| Connection refused | The CRM is not running on that port |
 
-Codex can also launch the bundled stdio launcher, with the key inline in the
-config file (a config paste, not a shell export):
+If the CRM is ready but the app does not connect:
 
-```toml
-[mcp_servers.mcpsuite-crm]
-command = "bash"
-args = ["/path/to/mcpsuite-crm/.scripts/mcp-stdio.sh"]
-[mcp_servers.mcpsuite-crm.env]
-MCPSUITE_API_KEY = "mcpsuite_YOUR_KEY"
-```
+- **The browser never opens.** The app may not support OAuth with a Client ID
+  Metadata Document.
+- **A cloud app cannot connect.** It cannot reach `localhost`. Use a public HTTPS
+  address.
+- **The page says "This app could not be connected".** Start again from the app,
+  since a request lasts ten minutes. If it fails again, check that the address in
+  the app is exactly `MCPSUITE_BASE_URL` plus `/mcp`, that you are not a viewer,
+  and that the server can reach the internet to read the app's metadata.
+- **It worked before and now returns `401`.** Check on the Agents page that the
+  agent is not revoked, then connect the app again.

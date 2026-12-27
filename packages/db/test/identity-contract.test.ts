@@ -12,7 +12,7 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import Database from "better-sqlite3";
 import { tmpdir } from "node:os";
@@ -24,7 +24,7 @@ import { bootstrap } from "../src/bootstrap.ts";
 import { createPorts } from "../src/repositories.ts";
 import { createSqliteIdentity } from "../src/sqlite-identity.ts";
 import { runGated } from "../src/gated-run.ts";
-import { authServices, csvServices } from "../src/services.ts";
+import { csvServices } from "../src/services.ts";
 import { AUTH_CODE_ISSUE_MAX, AUTH_CODE_MAX_ATTEMPTS, joinAuthKey } from "../src/openauth.ts";
 import type { IdentityStore, IdentityTestHooks } from "../src/identity.ts";
 import { connectPg, createPgPorts, provisionPgWorkspace, type PgHandle } from "../src/pg/repositories.ts";
@@ -35,8 +35,9 @@ import { createRuntime } from "../src/runtime.ts";
 import { initPgSchema } from "../src/pg/init.ts";
 
 const sha256Hex = (v: string): string => createHash("sha256").update(v).digest("hex");
+const grantHash = (): string => randomBytes(32).toString("hex");
 const RANDOM_ID = "01890000-0000-7000-8000-00000000beef"; // valid uuid, never inserted
-const catalog = buildCatalog({ auth: authServices, csv: csvServices });
+const catalog = buildCatalog({ csv: csvServices });
 
 interface Harness {
   identity: IdentityStore;
@@ -45,8 +46,10 @@ interface Harness {
   workspaceId: string;
   /** Lock the workspace the way hosting control does. */
   lockWorkspace: () => void | Promise<void>;
-  /** Overwrite an MCP key's stored last-used time. */
+  /** Overwrite an MCP agent's stored last-used time. */
   setMcpLastUsed: (clientId: string, iso: string) => void | Promise<void>;
+  /** Overwrite the stored kind of an agent's row: "oauth", or an API key's prefix from an older build. */
+  setMcpTokenPrefix: (clientId: string, prefix: string) => void | Promise<void>;
   /** Run a catalog query as the runtime role (PostgreSQL only). */
   catalogQuery: ((text: string) => Promise<Array<Record<string, unknown>>>) | null;
   /** SQLite only: the database file, for a second (other-process) connection. */
@@ -85,6 +88,9 @@ async function sqliteHarness(): Promise<Harness> {
     },
     setMcpLastUsed: (clientId, iso) => {
       db.$client.prepare("UPDATE mcp_clients SET last_used_at = ? WHERE id = ?").run(iso, clientId);
+    },
+    setMcpTokenPrefix: (clientId, prefix) => {
+      db.$client.prepare("UPDATE mcp_clients SET token_prefix = ? WHERE id = ?").run(prefix, clientId);
     },
     catalogQuery: null,
     sqliteFile: join(dir, "contract.db"),
@@ -145,6 +151,9 @@ async function pgHarness(): Promise<Harness> {
     },
     setMcpLastUsed: async (clientId, iso) => {
       await admin.pool.query("UPDATE crm.mcp_clients SET last_used_at = $1 WHERE id = $2", [iso, clientId]);
+    },
+    setMcpTokenPrefix: async (clientId, prefix) => {
+      await admin.pool.query("UPDATE crm.mcp_clients SET token_prefix = $1 WHERE id = $2", [prefix, clientId]);
     },
     catalogQuery: async (text) => (await app.pool.query(text)).rows,
     sqliteFile: null,
@@ -255,6 +264,46 @@ for (const adapter of ADAPTERS) {
         const values = await Promise.all(Array.from({ length: 20 }, () => identity.authKv.increment(key, null)));
         expect(values.sort((a, b) => a - b)).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
         expect(await identity.authKv.get(key)).toEqual({ value: "20", expiry: null });
+      });
+    });
+
+    describe("one-time entries", () => {
+      it("take returns the row once, and an expired or missing row never", async () => {
+        const key = joinAuthKey(["take", "once"]);
+        const expiry = Date.now() + 60_000;
+        await identity.authKv.set(key, JSON.stringify({ a: 1 }), expiry);
+        const taken = await identity.authKv.take(key);
+        expect(JSON.parse(taken!.value)).toEqual({ a: 1 });
+        expect(taken!.expiry).toBe(expiry);
+        expect(await identity.authKv.take(key)).toBeNull();
+        expect(await identity.authKv.get(key)).toBeNull();
+
+        await identity.authKv.set(key, "1", Date.now() - 1000);
+        expect(await identity.authKv.take(key)).toBeNull();
+      });
+
+      it("concurrent takes, alone or in transactions, have exactly one winner", async () => {
+        const key = joinAuthKey(["take", "race"]);
+        for (const attempt of [
+          () => identity.authKv.take(key),
+          () => identity.withTransaction(() => identity.authKv.take(key)),
+        ]) {
+          await identity.authKv.set(key, "1", null);
+          const results = await Promise.all(Array.from({ length: 20 }, attempt));
+          expect(results.filter((row) => row !== null)).toHaveLength(1);
+        }
+      });
+
+      it("a take rolls back with its transaction", async () => {
+        const key = joinAuthKey(["take", "rollback"]);
+        await identity.authKv.set(key, "1", null);
+        await expect(
+          identity.withTransaction(async () => {
+            await identity.authKv.take(key);
+            throw new Error("abort");
+          }),
+        ).rejects.toThrow("abort");
+        expect(await identity.authKv.take(key)).toEqual({ value: "1", expiry: null });
       });
     });
 
@@ -541,21 +590,20 @@ for (const adapter of ADAPTERS) {
       });
     });
 
-    // ── MCP keys ────────────────────────────────────────────────────────────
+    // ── MCP grants ────────────────────────────────────────────────────────────
 
-    describe("MCP keys", () => {
+    describe("MCP grants", () => {
       it("resolve to the creator's current authority and go inert when revoked or the creator is disabled", async () => {
         const creator = await activeUser("mcp");
-        const token = `mcpsuite_contract_${seq}_${"a".repeat(24)}`;
+        const hash = grantHash();
         const client = await ports.mcpClients.create({
           name: "Contract agent",
-          tokenHash: sha256Hex(token),
-          tokenPrefix: token.slice(0, 12),
+          tokenHash: hash,
           scopes: ["read", "write", "admin"],
           trust: "review_risky_actions",
           createdByUserId: creator.id,
         });
-        const resolved = await identity.resolveMcpToken(token);
+        const resolved = await identity.resolveMcpGrant(hash);
         expect(resolved).toMatchObject({
           clientId: client.id,
           workspaceId: h.workspaceId,
@@ -568,92 +616,127 @@ for (const adapter of ADAPTERS) {
         expect(resolved!.scopes).not.toContain("admin");
         expect((await ports.mcpClients.get(client.id))!.lastUsedAt).not.toBeNull();
 
-        expect(await identity.resolveMcpToken("mcpsuite_unknown")).toBeNull();
-        expect(await identity.resolveMcpToken(null)).toBeNull();
+        expect(await identity.resolveMcpGrant(grantHash())).toBeNull();
 
         await disable(creator.id);
-        expect(await identity.resolveMcpToken(token)).toBeNull();
+        expect(await identity.resolveMcpGrant(hash)).toBeNull();
 
         const other = await activeUser("mcp-revoke");
-        const token2 = `mcpsuite_contract_${seq}_${"b".repeat(24)}`;
+        const hash2 = grantHash();
         const client2 = await ports.mcpClients.create({
           name: "Revoked agent",
-          tokenHash: sha256Hex(token2),
-          tokenPrefix: token2.slice(0, 12),
+          tokenHash: hash2,
           scopes: ["read"],
           trust: "review_risky_actions",
           createdByUserId: other.id,
         });
-        expect(await identity.resolveMcpToken(token2)).not.toBeNull();
+        expect(await identity.resolveMcpGrant(hash2)).not.toBeNull();
         await ports.mcpClients.revoke(client2.id);
-        expect(await identity.resolveMcpToken(token2)).toBeNull();
+        expect(await identity.resolveMcpGrant(hash2)).toBeNull();
       });
 
-      const mcpKey = async (tag: string) => {
+      it("a row from a removed API key never resolves, shows up or changes", async () => {
+        const creator = await activeUser("mcp-old-key");
+        const oldKey = `mcpsuite_${"a".repeat(40)}`;
+        const hash = sha256Hex(oldKey);
+        const { id } = await ports.mcpClients.create({
+          name: "Old key agent",
+          tokenHash: hash,
+          scopes: ["read", "write"],
+          trust: "review_risky_actions",
+          createdByUserId: creator.id,
+        });
+        const listed = async () => (await ports.mcpClients.list()).some((client) => client.id === id);
+        // As an OAuth row it is live; the kind of row is all that changes below.
+        expect((await identity.resolveMcpGrant(hash))!.clientId).toBe(id);
+        expect(await listed()).toBe(true);
+        const lastUsed = new Date(Date.now() - 3_600_000).toISOString();
+        await h.setMcpLastUsed(id, lastUsed);
+        await h.setMcpTokenPrefix(id, oldKey.slice(0, 12));
+
+        expect(await identity.resolveMcpGrant(hash)).toBeNull();
+        expect(await identity.resolveMcpGrant(oldKey)).toBeNull();
+        expect(await listed()).toBe(false);
+        expect(await ports.mcpClients.get(id)).toBeNull();
+        expect(await ports.mcpClients.getByTokenHash(hash)).toBeNull();
+        await expect(ports.mcpClients.update(id, { name: "Changed" })).rejects.toMatchObject({ code: "not_found" });
+        await expect(ports.mcpClients.revoke(id)).rejects.toMatchObject({ code: "not_found" });
+
+        // The refused calls left the stored row alone.
+        await h.setMcpTokenPrefix(id, "oauth");
+        expect(await ports.mcpClients.get(id)).toMatchObject({ name: "Old key agent", revokedAt: null, lastUsedAt: lastUsed });
+      });
+
+      it("a grant reference is found only in its own workspace", async () => {
+        const grant = await mcpGrant("mcp-scoped");
+        expect(await ports.mcpClients.getByTokenHash(grant.hash)).toMatchObject({ id: grant.id, workspaceId: h.workspaceId });
+        expect(await h.portsFor(randomUUID()).mcpClients.getByTokenHash(grant.hash)).toBeNull();
+      });
+
+      const mcpGrant = async (tag: string) => {
         const creator = await activeUser(tag);
-        const token = `mcpsuite_contract_${tag}_${seq}`;
+        const hash = grantHash();
         const { id } = await ports.mcpClients.create({
           name: tag,
-          tokenHash: sha256Hex(token),
-          tokenPrefix: token.slice(0, 12),
+          tokenHash: hash,
           scopes: ["read"],
           trust: "review_risky_actions",
           createdByUserId: creator.id,
         });
         const lastUsedAt = async () => (await ports.mcpClients.get(id))!.lastUsedAt;
-        return { id, token, creator, lastUsedAt };
+        return { id, hash, creator, lastUsedAt };
       };
       const ago = (ms: number): string => new Date(Date.now() - ms).toISOString();
 
       it("refresh the last-used time only once it is over a minute old", async () => {
-        const key = await mcpKey("mcp-touch");
-        expect(await key.lastUsedAt()).toBeNull();
-        await identity.resolveMcpToken(key.token);
-        expect(await key.lastUsedAt()).not.toBeNull();
+        const grant = await mcpGrant("mcp-touch");
+        expect(await grant.lastUsedAt()).toBeNull();
+        await identity.resolveMcpGrant(grant.hash);
+        expect(await grant.lastUsedAt()).not.toBeNull();
 
         const recent = ago(30_000);
-        await h.setMcpLastUsed(key.id, recent);
-        const parallel = await Promise.all(Array.from({ length: 20 }, () => identity.resolveMcpToken(key.token)));
-        expect(parallel.every((client) => client?.clientId === key.id)).toBe(true);
-        expect(await key.lastUsedAt()).toBe(recent);
+        await h.setMcpLastUsed(grant.id, recent);
+        const parallel = await Promise.all(Array.from({ length: 20 }, () => identity.resolveMcpGrant(grant.hash)));
+        expect(parallel.every((client) => client?.clientId === grant.id)).toBe(true);
+        expect(await grant.lastUsedAt()).toBe(recent);
 
         const old = ago(61_000);
-        await h.setMcpLastUsed(key.id, old);
-        await identity.resolveMcpToken(key.token);
-        expect((await key.lastUsedAt())! > old).toBe(true);
+        await h.setMcpLastUsed(grant.id, old);
+        await identity.resolveMcpGrant(grant.hash);
+        expect((await grant.lastUsedAt())! > old).toBe(true);
 
         // Authority is still read on every call while the time is fresh.
-        await ports.users.update(key.creator.id, { role: "viewer" });
-        expect((await identity.resolveMcpToken(key.token))!.role).toBe("viewer");
-        await ports.mcpClients.revoke(key.id);
-        expect(await identity.resolveMcpToken(key.token)).toBeNull();
+        await ports.users.update(grant.creator.id, { role: "viewer" });
+        expect((await identity.resolveMcpGrant(grant.hash))!.role).toBe("viewer");
+        await ports.mcpClients.revoke(grant.id);
+        expect(await identity.resolveMcpGrant(grant.hash)).toBeNull();
       });
 
       if (adapter.name === "sqlite") {
         it("resolve while another process holds the write lock, and record the use later", async () => {
-          const key = await mcpKey("mcp-busy");
+          const grant = await mcpGrant("mcp-busy");
           const other = new Database(h.sqliteFile!);
           try {
             other.exec("BEGIN IMMEDIATE");
             // Never used: the due write is skipped, not waited for or thrown.
-            expect((await identity.resolveMcpToken(key.token))!.clientId).toBe(key.id);
-            expect(await key.lastUsedAt()).toBeNull();
+            expect((await identity.resolveMcpGrant(grant.hash))!.clientId).toBe(grant.id);
+            expect(await grant.lastUsedAt()).toBeNull();
             other.exec("COMMIT");
           } finally {
             other.close();
           }
-          await identity.resolveMcpToken(key.token);
-          expect(await key.lastUsedAt()).not.toBeNull();
+          await identity.resolveMcpGrant(grant.hash);
+          expect(await grant.lastUsedAt()).not.toBeNull();
         });
       } else {
-        it("resolve without waiting for a transaction that holds the key's row", async () => {
-          const key = await mcpKey("mcp-row-lock");
-          await identity.resolveMcpToken(key.token);
+        it("resolve without waiting for a transaction that holds the agent's row", async () => {
+          const grant = await mcpGrant("mcp-row-lock");
+          await identity.resolveMcpGrant(grant.hash);
           // Runs outside the transaction's call chain, so on its own connection.
           const outside = AsyncLocalStorage.snapshot();
           await ports.tx(async () => {
-            await ports.mcpClients.update(key.id, { name: "Renaming" });
-            const resolved = await outside(() => identity.resolveMcpToken(key.token));
+            await ports.mcpClients.update(grant.id, { name: "Renaming" });
+            const resolved = await outside(() => identity.resolveMcpGrant(grant.hash));
             expect(resolved!.name).toBe("mcp-row-lock");
           });
         });

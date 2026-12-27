@@ -27,7 +27,7 @@ _reset_failed = for u in $(1); do \
 	fi; \
 	done
 
-.PHONY: help setup db-setup dev build start mcp mcp-http \
+.PHONY: help setup db-setup dev build start mcp-http \
         test typecheck smoke clean deploy \
         autostart autostart-off autostart-status
 
@@ -54,10 +54,7 @@ build: ## Production build of the web app (apps/web/dist)
 start: ## Serve the production web build on :2222 (requires `make build`)
 	pnpm -s start
 
-mcp: ## Run the MCP server over stdio (Claude Code; auto-launched via .mcp.json)
-	pnpm -s mcp:stdio
-
-mcp-http: ## Run the MCP server over HTTP on :8765 (Claude Desktop / remote agents)
+mcp-http: ## Run the MCP server over HTTP on :8765 (when it runs apart from the web app)
 	pnpm -s mcp:http
 
 test: ## Run every package's test suite

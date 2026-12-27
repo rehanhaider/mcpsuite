@@ -2,7 +2,7 @@
 
 An open-source CRM built for humans and AI agents to operate together. The web
 application and every MCP client use the same typed operation catalog, with
-role checks, scoped agent keys, approval gates for risky agent actions, and a
+role checks, scoped agent access, approval gates for risky agent actions, and a
 shared audit trail.
 
 Install MCP Suite CRM with [Docker Compose](INSTALL.md) on Linux (amd64 or
@@ -13,7 +13,7 @@ arm64), or follow the [source installation guide](PRODUCTION.md).
 | Path | Purpose |
 | --- | --- |
 | `apps/web` | Login, the authenticated CRM under `/app/*`, and the HTTP operation API |
-| `apps/mcp` | MCP over stdio and HTTP |
+| `apps/mcp` | MCP over HTTP, with OAuth sign-in |
 | `packages/core` | Domain types, authorization policy, and operation catalog |
 | `packages/db` | SQLite persistence, schema, authentication, and bootstrap |
 
@@ -61,16 +61,28 @@ reverse-proxy guidance.
 
 ## Connect an agent
 
-In the CRM, open **Admin → Agents**, create an agent client, and copy the key
-shown once. The UI provides a ready-to-paste configuration. The full transport,
-scope, and trust-profile guide is in [docs/mcp.md](docs/mcp.md).
+1. In the CRM, open **Agents** and copy the MCP server address, such as
+   `http://localhost:2222/mcp`.
+2. Add it to your app as a remote (HTTP) MCP server.
+3. When your browser opens the CRM, sign in and choose Allow.
 
-Example for Claude Code:
+The app needs to support OAuth with a Client ID Metadata Document. It can read,
+write or both, as you allow. Risky actions wait for a person to approve them.
 
-```sh
-claude mcp add --transport http mcpsuite-crm http://localhost:2222/mcp \
-  --header "Authorization: Bearer mcpsuite_YOUR_KEY"
-```
+Cloud apps cannot reach `localhost`, so they need a public HTTPS address. See the
+[connection guide](docs/mcp.md) for the address to use, limits and
+troubleshooting.
+
+## Documentation
+
+- [Requirements](docs/requirements.md): what the product must do, with checks
+- [Glossary](docs/glossary.md): CRM, agent and OAuth terms
+- [Feature map](docs/product/crm-feature-map.md): what is built and what is not
+- [Agent connections](docs/mcp.md) and [authentication reference](docs/auth-api.md)
+- Decision records: [operation catalog](docs/adr/0001-operation-catalog.md),
+  [persistence](docs/adr/0002-persistence.md),
+  [MCP authorization](docs/adr/0003-mcp-authorization.md) and
+  [MCP SDK](docs/adr/0004-mcp-sdk.md)
 
 ## Development checks
 

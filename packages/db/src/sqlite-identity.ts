@@ -26,7 +26,7 @@ import {
   createSession,
   destroySession,
   isUnprovisionedSession,
-  resolveMcpToken,
+  resolveMcpGrant,
   resolveSessionAny,
   userMustChangePassword,
 } from "./auth.ts";
@@ -64,6 +64,7 @@ export function createSqliteIdentity(db: Db, options: { hooks?: IdentityTestHook
     set: (key, value, expiry) => unit(() => rawKv.set(key, value, expiry)),
     increment: (key, expiry) => unit(() => rawKv.increment(key, expiry)),
     remove: (key) => unit(() => rawKv.remove(key)),
+    take: (key) => unit(() => rawKv.take(key)),
     scanPrefix: (prefix) => unit(() => rawKv.scanPrefix(prefix)),
   };
 
@@ -149,8 +150,8 @@ export function createSqliteIdentity(db: Db, options: { hooks?: IdentityTestHook
       }),
     emailForAuthSubject: (subject) => unit(() => emailForAuthSubjectSync(db, subject)),
 
-    // --- MCP keys ---------------------------------------------------------
-    resolveMcpToken: (bearerToken) => unit(() => resolveMcpToken(db, bearerToken)),
+    // --- MCP grants -------------------------------------------------------
+    resolveMcpGrant: (grantHash) => unit(() => resolveMcpGrant(db, grantHash)),
 
     // --- gates ------------------------------------------------------------
     workspaceAccess: (workspaceId) => unit(() => resolveWorkspaceAccess(db, workspaceId)),

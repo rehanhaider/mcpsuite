@@ -1,11 +1,10 @@
 /**
- * Server-side service implementations injected into the operation catalog:
- * password hashing (scrypt), MCP API-key generation, and CSV parse/stringify.
+ * Server-side services: password hashing (scrypt) and CSV parse/stringify.
  */
 import { randomBytes, scryptSync, timingSafeEqual, createHash } from "node:crypto";
 import { parse } from "csv-parse/sync";
 import { stringify } from "csv-stringify/sync";
-import type { AuthServices, CsvServices } from "@mcpsuite/core";
+import type { CsvServices } from "@mcpsuite/core";
 
 const SCRYPT_N = 16384;
 const SCRYPT_R = 8;
@@ -45,22 +44,6 @@ export function generatePassword(length = 16): string {
   for (let i = 0; i < length; i++) out += PASSWORD_ALPHABET[bytes[i]! % PASSWORD_ALPHABET.length];
   return out;
 }
-
-/**
- * API keys look like `mcpsuite_<40 hex>`; we store only the SHA-256 hash.
- * Verification hashes the full presented token, so keys minted under the
- * pre-rebrand `emcp_` prefix keep working unchanged.
- */
-export function generateMcpToken(): { token: string; hash: string; prefix: string } {
-  const token = `mcpsuite_${randomBytes(20).toString("hex")}`;
-  return { token, hash: sha256Hex(token), prefix: token.slice(0, 12) };
-}
-
-export const authServices: AuthServices = {
-  hashPassword,
-  generatePassword: () => generatePassword(),
-  generateMcpToken,
-};
 
 export const csvServices: CsvServices = {
   parse(csv: string): Array<Record<string, string>> {

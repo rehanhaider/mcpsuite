@@ -296,7 +296,6 @@ describe.runIf(enabled)("postgres OpenAuth identity model (crm_app under forced 
     await portsA.mcpClients.create({
       name: "Revocable agent",
       tokenHash,
-      tokenPrefix: "mcpsuite_test",
       scopes: ["read"],
       trust: "review_risky_actions",
       createdByUserId: u.id,
@@ -322,13 +321,63 @@ describe.runIf(enabled)("postgres OpenAuth identity model (crm_app under forced 
     await portsA.mcpClients.create({
       name: "Pending-owned agent",
       tokenHash: pendingHash,
-      tokenPrefix: "mcpsuite_test",
       scopes: ["read"],
       trust: "review_risky_actions",
       createdByUserId: pendingId,
     });
     expect((await app.pool.query("SELECT enabled FROM crm.resolve_mcp_key($1)", [pendingHash])).rows[0]?.enabled).toBe(false);
     await portsA.users.deletePermanently(pendingId);
+  });
+
+  it("concurrent scope removals cannot restore a scope the other one removed", async () => {
+    const client = await portsA.mcpClients.create({
+      name: "Both scopes",
+      tokenHash: sha256Hex("concurrent-scope-removal"),
+      scopes: ["read", "write"],
+      trust: "review_risky_actions",
+      createdByUserId: ownerA.id,
+    });
+
+    // Neither transaction writes until both have read the original grant.
+    let waiting = 2;
+    let release!: () => void;
+    const bothRead = new Promise<void>((resolve) => (release = resolve));
+    const narrowTo = (scope: "read" | "write") =>
+      portsA.tx(async () => {
+        const before = await portsA.mcpClients.get(client.id);
+        if (--waiting === 0) release();
+        await bothRead;
+        expect(before!.scopes).toEqual(["read", "write"]);
+        return portsA.mcpClients.update(client.id, { name: `Only ${scope}`, scopes: [scope] });
+      });
+    const outcomes = await Promise.allSettled([narrowTo("read"), narrowTo("write")]);
+
+    const won = outcomes.flatMap((o) => (o.status === "fulfilled" ? [o.value] : []));
+    const lost = outcomes.flatMap((o) => (o.status === "rejected" ? [o.reason] : []));
+    expect(won).toHaveLength(1);
+    expect(lost).toHaveLength(1);
+    expect(lost[0]).toBeInstanceOf(OpError);
+    expect(lost[0]).toMatchObject({ code: "forbidden", message: expect.stringMatching(/connect it again/) });
+    const winner = won[0]!;
+    expect([["read"], ["write"]]).toContainEqual(winner.scopes);
+    expect(winner.name).toBe(`Only ${winner.scopes[0]}`);
+    expect(await portsA.mcpClients.get(client.id)).toEqual(winner);
+
+    // A stale re-grant is refused whole: the name and trust sent with it do not land.
+    await expect(
+      portsA.mcpClients.update(client.id, { name: "Stale", scopes: ["read", "write"], trust: "trusted_agent" }),
+    ).rejects.toMatchObject({ code: "forbidden" });
+    expect(await portsA.mcpClients.get(client.id)).toEqual(winner);
+
+    // Updates that add nothing still work; unknown and other-workspace ids stay not_found.
+    expect(await portsA.mcpClients.update(client.id, { name: "Renamed", scopes: winner.scopes })).toEqual({
+      ...winner,
+      name: "Renamed",
+    });
+    await expect(portsA.mcpClients.update(RANDOM_ID, { scopes: ["read"] })).rejects.toMatchObject({ code: "not_found" });
+    await expect(portsB.mcpClients.update(client.id, { scopes: winner.scopes })).rejects.toMatchObject({
+      code: "not_found",
+    });
   });
 
   // ── 4. Disable revocation sweep (docs/issues/0022, pg mirror) ─────────────
@@ -340,7 +389,6 @@ describe.runIf(enabled)("postgres OpenAuth identity model (crm_app under forced 
     const activeClient = await portsA.mcpClients.create({
       name: "Sweep active",
       tokenHash: `mcp-hash-${Math.random().toString(36).slice(2)}`,
-      tokenPrefix: "mcpsuite_test",
       scopes: ["read"],
       trust: "review_risky_actions",
       createdByUserId: u.id,
@@ -348,7 +396,6 @@ describe.runIf(enabled)("postgres OpenAuth identity model (crm_app under forced 
     const preRevoked = await portsA.mcpClients.create({
       name: "Sweep already revoked",
       tokenHash: `mcp-hash-${Math.random().toString(36).slice(2)}`,
-      tokenPrefix: "mcpsuite_test",
       scopes: ["read"],
       trust: "review_risky_actions",
       createdByUserId: u.id,
@@ -591,7 +638,6 @@ describe.runIf(enabled)("postgres OpenAuth identity model (crm_app under forced 
     const client = await portsA.mcpClients.create({
       name: "Victim agent",
       tokenHash: `mcp-hash-${Math.random().toString(36).slice(2)}`,
-      tokenPrefix: "mcpsuite_test",
       scopes: ["read", "write"],
       trust: "review_risky_actions",
       createdByUserId: victim.id,
@@ -599,7 +645,6 @@ describe.runIf(enabled)("postgres OpenAuth identity model (crm_app under forced 
     const revoked = await portsA.mcpClients.create({
       name: "Victim revoked agent",
       tokenHash: `mcp-hash-${Math.random().toString(36).slice(2)}`,
-      tokenPrefix: "mcpsuite_test",
       scopes: ["read"],
       trust: "review_risky_actions",
       createdByUserId: victim.id,

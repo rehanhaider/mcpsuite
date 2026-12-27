@@ -1,6 +1,7 @@
 /**
  * Issue #49: two-workspace isolation through real server functions, API ops,
- * MCP HTTP tools/resources and MCP stdio, all connected as crm_app.
+ * and MCP tools/resources on both HTTP mounts (the web process and the
+ * standalone server), all connected as crm_app. The agent signs in with OAuth.
  * Contract: docs/architecture/postgres-tenant-isolation.md §7 Transport tests.
  *
  *   cd apps/web && PG_TESTS=1 \
@@ -19,13 +20,13 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createClientRpc } from "@tanstack/react-start/client-rpc";
 import { newId, type OpResult } from "@mcpsuite/core";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { connectPg, createPgPorts, provisionPgWorkspace, type PgHandle } from "../../../packages/db/src/pg/repositories.ts";
 import { initPgSchema } from "../../../packages/db/src/pg/init.ts";
 import { createPgRuntime } from "../../../packages/db/src/pg/runtime.ts";
 import { dropTestDatabase, setTestRolePassword } from "../../../packages/db/test/pg-test-support.ts";
 import { seed, type Seed, context, ok, noVictimData } from "../../../packages/db/test/catalog-isolation-cases.ts";
-import { startStdio, type RpcResponse, type StdioChild } from "../../mcp/test/stdio-client.ts";
+import { oauthAccessToken } from "../../mcp/test/oauth-flow.ts";
 
 const ENABLED = process.env.PG_TESTS === "1" && !!process.env.DATABASE_URL;
 const DB = "mcpsuite_web_transport_isolation";
@@ -43,12 +44,18 @@ const serverFnId = (name: "op" | "whoami") => createHash("sha256")
 type Input = Record<string, unknown>;
 type Hostile = { ws: string };
 type Call = { raw: unknown; result: OpResult };
-type Endpoint = "serverFn" | "apiOps" | "mcpWeb" | "mcpHttp" | "stdio";
+type AgentEndpoint = "mcpWeb" | "mcpHttp";
+type Endpoint = "serverFn" | "apiOps" | AgentEndpoint;
 type Adapter = (operation: string, input: Input, hostile?: Hostile) => Promise<Call>;
+type RpcResponse = {
+  id: number;
+  result?: { isError?: boolean; content?: Array<{ type: string; text?: string }>; [key: string]: unknown };
+  error?: { code: number; message: string };
+};
 type RpcEnvelope = Omit<RpcResponse, "id"> & { jsonrpc?: string };
 type ServerChild = { child: ChildProcess; log: string; signal: NodeJS.Signals };
-const all: Endpoint[] = ["serverFn", "apiOps", "mcpWeb", "mcpHttp", "stdio"];
-const agents: Endpoint[] = ["mcpWeb", "mcpHttp", "stdio"];
+const all: Endpoint[] = ["serverFn", "apiOps", "mcpWeb", "mcpHttp"];
+const agents: AgentEndpoint[] = ["mcpWeb", "mcpHttp"];
 const humans: Endpoint[] = ["serverFn", "apiOps"];
 const pause = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
 
@@ -128,13 +135,12 @@ describe.runIf(ENABLED)("#49 transport isolation — PostgreSQL as crm_app", () 
   let admin: PgHandle;
   let app: PgHandle;
   let runtime: Awaited<ReturnType<typeof createPgRuntime>>;
-  let stdio: StdioChild;
   let wsA: string;
   let wsB: string;
   let A: Seed;
   let B: Seed;
   let cookie: string;
-  let key: string;
+  let accessToken: string;
   let webBase: string;
   let mcpBase: string;
   const servers: ServerChild[] = [];
@@ -176,9 +182,6 @@ describe.runIf(ENABLED)("#49 transport isolation — PostgreSQL as crm_app", () 
     ok(await runtime.run(context(wsB, B.user.id), "company.get", { id: B.company.id }));
     const { token } = await runtime.identity.createSession(A.user.id);
     cookie = `mcpsuite_session=${encodeURIComponent(token)}`;
-    key = (ok(await runtime.run(context(wsA, A.user.id), "mcpClient.create", {
-      name: "Transport isolation agent", scopes: ["read", "write", "approvals"], trust: "review_risky_actions",
-    })) as { token: string }).token;
 
     const columns = (await admin.pool.query("SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'crm' AND column_name IN ('workspace_id', 'user_id') ORDER BY table_name, column_name")).rows;
     const tables = new Map<string, string>();
@@ -200,6 +203,11 @@ describe.runIf(ENABLED)("#49 transport isolation — PostgreSQL as crm_app", () 
     if (build.status !== 0) throw new Error(`Production build failed: ${build.error ?? build.status}\n${build.stdout}\n${build.stderr}`);
     webBase = `http://127.0.0.1:${await freePort()}`;
     mcpBase = `http://127.0.0.1:${await freePort()}`;
+    // One public origin for both processes, and for the consent that issues the token.
+    vi.stubEnv("MCPSUITE_BASE_URL", webBase);
+    accessToken = await oauthAccessToken(
+      { ...runtime, adapter: "postgres", ping: async () => { await app.pool.query("SELECT 1"); } }, token, webBase,
+    );
     const env = { ...process.env, DATABASE_URL: appUrl };
     // srvx --prod serves in this one process and drains for up to 5s on SIGTERM, then the idle pg pool holds it open; the test needs no graceful drain.
     const web = launch(join(webDir, "node_modules/.bin/srvx"), [
@@ -214,7 +222,6 @@ describe.runIf(ENABLED)("#49 transport isolation — PostgreSQL as crm_app", () 
     servers.push(mcp);
     await healthy(web, webBase);
     await healthy(mcp, mcpBase);
-    stdio = await startStdio({ ...env, MCPSUITE_API_KEY: key });
     beforeB = await snapshotB();
   }, 300_000);
 
@@ -224,7 +231,7 @@ describe.runIf(ENABLED)("#49 transport isolation — PostgreSQL as crm_app", () 
       try { await action(); } catch (error) { errors.push(error); }
     };
     // Every step runs even if an earlier one failed, so nothing is left behind.
-    await collect(() => stdio?.close());
+    await collect(() => { vi.unstubAllEnvs(); });
     for (const server of servers) await collect(() => stop(server));
     await collect(() => runtime?.close());
     await collect(() => app?.close());
@@ -274,15 +281,11 @@ describe.runIf(ENABLED)("#49 transport isolation — PostgreSQL as crm_app", () 
     };
   }
 
-  async function mcpRequest(endpoint: Endpoint, method: string, params: Input, hostile?: Hostile): Promise<{ raw: unknown; rpc: RpcEnvelope }> {
-    if (endpoint === "stdio") {
-      const { id: _id, ...rpc } = await stdio.request(method, params);
-      return { raw: rpc, rpc };
-    }
+  async function mcpRequest(endpoint: AgentEndpoint, method: string, params: Input, hostile?: Hostile): Promise<{ raw: unknown; rpc: RpcEnvelope }> {
     const { query, headers } = vectors(hostile);
     const response = await fetch(`${endpoint === "mcpWeb" ? webBase : mcpBase}/mcp${query}`, {
       method: "POST",
-      headers: { ...headers, authorization: `Bearer ${key}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      headers: { ...headers, authorization: `Bearer ${accessToken}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
       body: JSON.stringify({ jsonrpc: "2.0", id: nextRpcId++, method, params }),
     });
     const { id: _id, ...rpc } = await response.json() as RpcResponse;
@@ -308,10 +311,9 @@ describe.runIf(ENABLED)("#49 transport isolation — PostgreSQL as crm_app", () 
     },
     mcpWeb: (name, input, hostile) => callMcp("mcpWeb", name, input, hostile),
     mcpHttp: (name, input, hostile) => callMcp("mcpHttp", name, input, hostile),
-    stdio: (name, input, hostile) => callMcp("stdio", name, input, hostile),
   };
 
-  async function callMcp(endpoint: Endpoint, name: string, input: Input, hostile?: Hostile): Promise<Call> {
+  async function callMcp(endpoint: AgentEndpoint, name: string, input: Input, hostile?: Hostile): Promise<Call> {
     const { raw, rpc } = await mcpRequest(endpoint, "tools/call", toolParams(name, input, hostile), hostile);
     return { raw, result: toolResult(rpc) };
   }
@@ -324,7 +326,7 @@ describe.runIf(ENABLED)("#49 transport isolation — PostgreSQL as crm_app", () 
     }, 120_000);
   }
 
-  async function paired(operation: string, bId: string, input: (id: string) => Input, endpoints: Endpoint[], expected: "not_found" | "empty" | "pending"): Promise<void> {
+  async function paired(operation: string, bId: string, input: (id: string) => Input, endpoints: Endpoint[], expected: "not_found" | "denied" | "empty" | "pending"): Promise<void> {
     const results: OpResult[] = [];
     for (const endpoint of endpoints) {
       const randomId = newId();
@@ -340,6 +342,7 @@ describe.runIf(ENABLED)("#49 transport isolation — PostgreSQL as crm_app", () 
       for (const call of [foreign, absent]) {
         const message = `${endpoint}: ${JSON.stringify(call.raw)}`;
         if (expected === "not_found") expect(call.result, message).toMatchObject({ status: "error", error: { code: "not_found" } });
+        if (expected === "denied") expect(call.result, message).toMatchObject({ status: "error", error: { code: "forbidden" } });
         if (expected === "empty") expect(call.result, message).toMatchObject({ status: "ok", data: { items: [], total: 0 } });
         if (expected === "pending") {
           expect(call.result, message).toMatchObject({ status: "pending_approval" });
@@ -357,12 +360,12 @@ describe.runIf(ENABLED)("#49 transport isolation — PostgreSQL as crm_app", () 
   probeTest("3. company.update cannot change B", () => paired("company.update", B.company.id, (id) => ({ id, name: "Alpha edited" }), all, "not_found"));
   probeTest("4. company.linkPerson cannot link B", () => paired("company.linkPerson", B.person.id, (personId) => ({ companyId: A.company.id, personId }), all, "not_found"));
   probeTest("5. deal.addStakeholder cannot link B", () => paired("deal.addStakeholder", B.person.id, (personId) => ({ dealId: A.deal.id, personId }), all, "not_found"));
-  probeTest("6. pendingAction.get hides B approvals", () => paired("pendingAction.get", B.pending.id, (id) => ({ id }), all, "not_found"));
-  probeTest("7. pendingAction.approve cannot approve B", () => paired("pendingAction.approve", B.pending.id, (id) => ({ id }), all, "not_found"));
+  probeTest("6. pendingAction.get hides B approvals", () => paired("pendingAction.get", B.pending.id, (id) => ({ id }), humans, "not_found"));
+  probeTest("7. pendingAction.approve cannot approve B", () => paired("pendingAction.approve", B.pending.id, (id) => ({ id }), humans, "not_found"));
   probeTest("8. human company.delete cannot delete B", () => paired("company.delete", B.company.id, (id) => ({ id }), humans, "not_found"));
   probeTest("9. agent company.delete gates without previewing B", () => paired("company.delete", B.company.id, (id) => ({ id }), agents, "pending"));
 
-  async function pairedRpc(method: string, bId: string, params: (id: string) => Input, endpoints: Endpoint[]): Promise<void> {
+  async function pairedRpc(method: string, bId: string, params: (id: string) => Input, endpoints: AgentEndpoint[]): Promise<void> {
     const errors: unknown[] = [];
     for (const endpoint of endpoints) {
       const randomId = newId();
@@ -386,7 +389,7 @@ describe.runIf(ENABLED)("#49 transport isolation — PostgreSQL as crm_app", () 
   }
 
   probeTest("10. MCP resource URLs cannot read B", () => pairedRpc("resources/read", B.company.id, (id) => ({ uri: `mcpsuite://context/company/${id}` }), agents));
-  probeTest("11. MCP tasks cannot read B approvals", () => pairedRpc("tasks/get", B.pending.id, (taskId) => ({ taskId }), ["mcpWeb", "mcpHttp"]));
+  probeTest("11. MCP tasks cannot read B approvals", () => pairedRpc("tasks/get", B.pending.id, (taskId) => ({ taskId }), agents));
 
   probeTest("12. hostile workspace IDs cannot override an A read", async () => {
     for (const endpoint of all) {
@@ -431,5 +434,51 @@ describe.runIf(ENABLED)("#49 transport isolation — PostgreSQL as crm_app", () 
     expect(response.result).toMatchObject({ workspace: { id: wsA, name: "Alpha workspace" }, user: { id: A.user.id } });
     noVictimData(response.result, B);
     expect(await snapshotB()).toBe(beforeB);
+  });
+
+  // OAuth grants read and write only, so approvals are out of an agent's reach
+  // in every workspace, its own included.
+  probeTest("16. agents cannot read or approve approvals", async () => {
+    for (const operation of ["pendingAction.get", "pendingAction.approve"]) {
+      await paired(operation, B.pending.id, (id) => ({ id }), agents, "denied");
+      for (const endpoint of agents) {
+        const own = (await adapters[endpoint](operation, { id: A.pending.id })).result;
+        expect(own, `${endpoint} ${operation}`).toMatchObject({ status: "error", error: { code: "forbidden" } });
+      }
+    }
+    // The refused approval of company.delete did not run.
+    const company = await admin.pool.query("SELECT workspace_id::text FROM crm.companies WHERE id = $1", [A.company.id]);
+    expect(company.rows).toEqual([{ workspace_id: wsA }]);
+    const statuses = await admin.pool.query("SELECT DISTINCT status FROM crm.pending_actions WHERE id = ANY($1::uuid[])", [[A.pending.id, B.pending.id]]);
+    expect(statuses.rows).toEqual([{ status: "pending" }]);
+  });
+
+  probeTest("17. agents cannot be created directly", async () => {
+    for (const endpoint of humans) {
+      const { result } = await adapters[endpoint]("mcpClient.create", { name: "Direct agent", scopes: ["read"] }, { ws: wsB });
+      expect(result, endpoint).toMatchObject({ status: "error", error: { code: "forbidden" } });
+      noVictimData(result, B);
+      expect(await snapshotB()).toBe(beforeB);
+    }
+  });
+
+  probeTest("18. both MCP mounts refuse API keys and missing tokens", async () => {
+    for (const base of [webBase, mcpBase]) {
+      for (const authorization of [undefined, `Bearer mcpsuite_${"0".repeat(48)}`]) {
+        const response = await fetch(`${base}/mcp`, {
+          method: "POST",
+          headers: {
+            ...(authorization ? { authorization } : {}), cookie,
+            "content-type": "application/json", accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: nextRpcId++, method: "tools/call", params: toolParams("company.list", {}) }),
+        });
+        expect(response.status, base).toBe(401);
+        expect(response.headers.get("www-authenticate"), base).toContain(`${webBase}/.well-known/oauth-protected-resource/mcp`);
+        const body = await response.json();
+        expect(body, base).toMatchObject({ error: "unauthorized" });
+        noVictimData(body, B);
+      }
+    }
   });
 });

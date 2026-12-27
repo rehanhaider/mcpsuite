@@ -49,6 +49,10 @@ export interface AuthKvStore {
    */
   increment(key: string, expiry: number | null): Promise<number>;
   remove(key: string): Promise<void>;
+  /** Atomically delete a row and return it: of any number of concurrent calls,
+   * exactly one gets it. An expired row is deleted and reads as absent.
+   */
+  take(key: string): Promise<{ value: string; expiry: number | null } | null>;
   /** Every row whose key starts with `prefix` (plain string prefix, no decoding). */
   scanPrefix(prefix: string): Promise<Array<{ key: string; value: string; expiry: number | null }>>;
 }
@@ -75,6 +79,8 @@ export function sqliteAuthKv(db: Db): AuthKvStore {
       return { value: row.value, expiry: row.expiry };
     },
     async set(key, value, expiry) {
+      // Writes sweep expired rows, as the PostgreSQL adapter does.
+      db.delete(t.openauthKv).where(lt(t.openauthKv.expiry, Date.now())).run();
       db.insert(t.openauthKv)
         .values({ key, value, expiry })
         .onConflictDoUpdate({ target: t.openauthKv.key, set: { value, expiry } })
@@ -97,6 +103,11 @@ export function sqliteAuthKv(db: Db): AuthKvStore {
     },
     async remove(key) {
       db.delete(t.openauthKv).where(eq(t.openauthKv.key, key)).run();
+    },
+    async take(key) {
+      const row = db.delete(t.openauthKv).where(eq(t.openauthKv.key, key)).returning().get();
+      if (!row || (row.expiry != null && row.expiry <= Date.now())) return null;
+      return { value: row.value, expiry: row.expiry };
     },
     async scanPrefix(prefix) {
       // Opportunistic cleanup keeps scans (refresh-token enumeration) honest.

@@ -12,7 +12,6 @@
     "dev": "pnpm --filter @mcpsuite/web dev",
     "build": "pnpm --filter @mcpsuite/web build",
     "start": "pnpm --filter @mcpsuite/web start",
-    "mcp:stdio": "pnpm --filter @mcpsuite/mcp stdio",
     "mcp:http": "pnpm --filter @mcpsuite/mcp http",
     "db:setup": "pnpm --filter @mcpsuite/db run setup",
     "test": "pnpm -r --workspace-concurrency=1 test",

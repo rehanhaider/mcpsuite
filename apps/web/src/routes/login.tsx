@@ -10,7 +10,7 @@ import { useState } from "react";
 import { ButtonSpinner } from "~/components/ui.tsx";
 import { Button } from "~/components/ui/button.tsx";
 import { Input } from "~/components/ui/input.tsx";
-import { safeLoginRedirect } from "~/lib/login-redirect.ts";
+import { needsDocumentLoad, safeLoginRedirect } from "~/lib/login-redirect.ts";
 import { whoamiQuery } from "~/routes/__root.tsx";
 import { login } from "~/server/fns.ts";
 
@@ -51,7 +51,10 @@ export const Route = createFileRoute("/login")({
   beforeLoad: async ({ context, search }) => {
     const auth = await context.queryClient.ensureQueryData(whoamiQuery);
     if (auth?.passwordMustChange) throw redirect({ to: "/set-password", search: { redirect: search.redirect } });
-    if (auth) throw redirect({ href: search.redirect ?? "/app" });
+    if (auth) {
+      const href = search.redirect ?? "/app";
+      throw redirect({ href, reloadDocument: needsDocumentLoad(href) });
+    }
   },
   component: LoginPage,
 });
@@ -79,7 +82,9 @@ function LoginPage() {
         if (res.mustChangePassword) {
           navigate({ to: "/set-password", search: { redirect: search.redirect } });
         } else {
-          navigate({ href: search.redirect ?? "/app" });
+          const target = search.redirect ?? "/app";
+          if (needsDocumentLoad(target)) window.location.assign(target);
+          else navigate({ href: target });
         }
       } else {
         setError(res.error);
@@ -148,7 +153,11 @@ function LoginPage() {
           </Button>
           <p className="pt-1 text-center text-xs text-muted-foreground/70">
             Invited or resetting?{" "}
-            <Link to="/set-password" className="text-foreground/80 underline-offset-2 hover:underline">
+            <Link
+              to="/set-password"
+              search={{ redirect: search.redirect }}
+              className="text-foreground/80 underline-offset-2 hover:underline"
+            >
               Use a setup code
             </Link>{" "}
             ·{" "}

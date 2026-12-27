@@ -32,9 +32,6 @@
  * Deliberate behavior deltas vs the SQLite adapter (all doc-driven):
  * - `maintenance.backup()` throws `forbidden`: hosted physical backups happen
  *   only through private operational credentials, never app surfaces.
- * - `mcpClients.getByTokenHash` is workspace-scoped here; global key
- *   resolution goes through the `crm.resolve_mcp_key` lookup (schema.sql),
- *   not a port.
  * - Hard deletes also clear company/person list memberships (typed FKs
  *   cascade); SQLite leaves those rows orphaned.
  * - Association storage is typed-per-entity (company_tags, …); the generic
@@ -550,7 +547,6 @@ const mapAudit = (r: Row<typeof t.auditEvents>): AuditEvent => ({
 const mapMcpClient = (r: Row<typeof t.mcpClients>): McpClient => ({
   id: r.id,
   name: r.name,
-  tokenPrefix: r.tokenPrefix,
   scopes: (r.scopes ?? []) as McpScope[],
   trust: r.trust as TrustProfile,
   createdByUserId: r.createdByUserId,
@@ -2959,13 +2955,16 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
 
   // --- MCP clients ------------------------------------------------------------------
 
+  /** Only OAuth agents of this workspace. Rows from removed API keys are neither shown nor changed. */
+  const oauthClients = and(eq(t.mcpClients.workspaceId, ws), eq(t.mcpClients.tokenPrefix, "oauth"));
+
   const mcpClientsPort: AsyncPort<Ports["mcpClients"]> & { revokeAllForUser(userId: string): Promise<number> } = {
     async list() {
       return run(async (x) => {
         const rows = await x
           .select()
           .from(t.mcpClients)
-          .where(eq(t.mcpClients.workspaceId, ws))
+          .where(oauthClients)
           .orderBy(desc(t.mcpClients.createdAt));
         return rows.map(mapMcpClient);
       });
@@ -2975,19 +2974,19 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
         const [r] = await x
           .select()
           .from(t.mcpClients)
-          .where(and(eq(t.mcpClients.workspaceId, ws), eq(t.mcpClients.id, uid(id))))
+          .where(and(oauthClients, eq(t.mcpClients.id, uid(id))))
           .limit(1);
         return r ? mapMcpClient(r) : null;
       });
     },
     async getByTokenHash(hash) {
-      // Workspace-scoped on purpose: global key resolution belongs to the
+      // Workspace-scoped on purpose: global grant resolution belongs to the
       // read-only crm.resolve_mcp_key lookup (schema.sql), not a port.
       return run(async (x) => {
         const [r] = await x
           .select()
           .from(t.mcpClients)
-          .where(and(eq(t.mcpClients.workspaceId, ws), eq(t.mcpClients.tokenHash, hash)))
+          .where(and(oauthClients, eq(t.mcpClients.tokenHash, hash)))
           .limit(1);
         return r ? { ...mapMcpClient(r), workspaceId: r.workspaceId } : null;
       });
@@ -3000,7 +2999,7 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
           workspaceId: ws,
           name: input.name,
           tokenHash: input.tokenHash,
-          tokenPrefix: input.tokenPrefix,
+          tokenPrefix: "oauth",
           scopes: input.scopes,
           trust: input.trust,
           createdByUserId: input.createdByUserId,
@@ -3011,17 +3010,27 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
     },
     async update(id, patch) {
       return run(async (x) => {
-        await x
+        // Scopes only ever narrow. The caller's own check reads before this
+        // write, so the statement repeats it: when a concurrent update commits
+        // first, PostgreSQL re-evaluates the predicate against its result.
+        const stillGranted =
+          patch.scopes !== undefined
+            ? sql`${t.mcpClients.scopes} @> ${JSON.stringify(patch.scopes)}::jsonb`
+            : undefined;
+        const [r] = await x
           .update(t.mcpClients)
           .set({
             ...(patch.name !== undefined ? { name: patch.name } : {}),
             ...(patch.scopes !== undefined ? { scopes: patch.scopes } : {}),
             ...(patch.trust !== undefined ? { trust: patch.trust } : {}),
           })
-          .where(and(eq(t.mcpClients.workspaceId, ws), eq(t.mcpClients.id, uid(id))));
-        const c = await mcpClientsPort.get(id);
-        if (!c) throw OpError.notFound("MCP client", id);
-        return c;
+          .where(and(oauthClients, eq(t.mcpClients.id, uid(id)), stillGranted))
+          .returning();
+        if (r) return mapMcpClient(r);
+        if (!(await mcpClientsPort.get(id))) throw OpError.notFound("MCP client", id);
+        throw OpError.forbidden(
+          "Cannot add a scope this agent no longer has — connect it again to approve more access",
+        );
       });
     },
     async revoke(id) {
@@ -3029,7 +3038,7 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
         await x
           .update(t.mcpClients)
           .set({ revokedAt: new Date() })
-          .where(and(eq(t.mcpClients.workspaceId, ws), eq(t.mcpClients.id, uid(id))));
+          .where(and(oauthClients, eq(t.mcpClients.id, uid(id))));
         const c = await mcpClientsPort.get(id);
         if (!c) throw OpError.notFound("MCP client", id);
         return c;

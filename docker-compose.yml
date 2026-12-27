@@ -13,12 +13,13 @@
 # logs (`docker compose logs mcpsuite`) — redeem it at /set-password.
 #
 # Exposing to the internet: don't publish the port directly. Put a reverse
-# proxy with TLS in front — see "Put it behind HTTPS" in PRODUCTION.md.
+# proxy with TLS in front — see "Put it behind HTTPS" in PRODUCTION.md. Agents
+# can then connect only if MCPSUITE_BASE_URL is set to the public origin.
 services:
   mcpsuite:
     image: rehanhaider/mcpsuite-crm:${MCPSUITE_VERSION:-latest}
     ports:
-      - "2222:2222" # web UI + /api + /mcp (agents; per-agent API keys from Admin → Agents) + /healthz
+      - "2222:2222" # web UI + /api + /mcp (agents; users connect them with OAuth sign-in) + /healthz
     volumes:
       - ./data:/data
     environment:

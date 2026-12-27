@@ -67,7 +67,7 @@ LABEL org.opencontainers.image.title="MCP Suite CRM" \
 # loopback, but in a container it must listen on the bridge interface or the
 # published port (-p 8765:8765) would connect to nothing. Auth still applies
 # (see apps/mcp/src/http.ts) — don't publish any port to the internet without
-# a reverse proxy + agent API keys.
+# a TLS reverse proxy and MCPSUITE_BASE_URL set to its public origin.
 ENV NODE_ENV=production \
     DB_PATH=/data/mcpsuite.db \
     WEB_PORT=2222 \

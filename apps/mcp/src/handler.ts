@@ -8,16 +8,18 @@
  *     deployments that scale MCP separately.
  *
  * Auth, per request:
- *   `Authorization: Bearer mcpsuite_…` — an MCP client API key created in
- *   Admin → Agents. Scopes + trust profile come from the client record.
- *   Any other request (missing/invalid key) gets 401.
+ *   `Authorization: Bearer mcpsuite_oauth_…` — an OAuth access token
+ *   (oauth.ts), the only credential accepted.
+ *   Any other request gets 401. It points at the OAuth metadata, or says what
+ *   to configure when the server does not know its public origin.
  *
  * Stateless mode: a fresh McpServer + transport per request, no session ids.
  */
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { mcpContext, type AnyRuntime } from "@mcpsuite/db";
+import type { AnyRuntime } from "@mcpsuite/db";
 import type { ErrorPayload, OpResult, RequestContext } from "@mcpsuite/core";
 import type { PendingAction } from "@mcpsuite/core/domain";
+import { bearerChallenge, describeFailure, isOAuthAccessToken, resolveAccessToken } from "./oauth.ts";
 import { createMcpServer, lockedRpcRejection, toText } from "./server.ts";
 
 const TASKS_EXTENSION = "io.modelcontextprotocol/tasks";
@@ -153,11 +155,9 @@ function json(status: number, body: unknown, headers: Record<string, string> = {
 
 async function resolveContext(request: Request, runtime: AnyRuntime): Promise<RequestContext | null> {
   const header = request.headers.get("authorization");
-  if (header?.startsWith("Bearer ")) {
-    const client = await runtime.identity.resolveMcpToken(header.slice("Bearer ".length).trim());
-    return client ? mcpContext(client) : null;
-  }
-  return null;
+  if (!header?.startsWith("Bearer ")) return null;
+  const token = header.slice("Bearer ".length).trim();
+  return isOAuthAccessToken(token) ? resolveAccessToken(request, runtime, token) : null;
 }
 
 async function readBody(request: Request): Promise<unknown> {
@@ -184,15 +184,18 @@ export async function handleMcpRequest(request: Request, runtime: AnyRuntime): P
 
     const ctx = await resolveContext(request, runtime);
     if (!ctx) {
+      const challenge = bearerChallenge(request);
       return json(401, {
         error: "unauthorized",
-        message: "Send Authorization: Bearer <mcpsuite API key> — create one in the web UI under Admin → Agents.",
-      });
+        message: challenge
+          ? "MCP over HTTP accepts OAuth access tokens only. Sign in through an MCP client that supports OAuth."
+          : "MCP over HTTP accepts OAuth access tokens only, and OAuth is not configured. Set MCPSUITE_BASE_URL to this server's public https origin, without a path, and restart.",
+      }, challenge ? { "www-authenticate": challenge } : {});
     }
 
     const body = await readBody(request);
 
-    // Hosted access gate: the key identified a client (auth succeeded), but a
+    // Hosted access gate: the token identified a client (auth succeeded), but a
     // locked workspace refuses tool calls and resource reads at the JSON-RPC
     // layer. Handshake and listing methods still pass through.
     if ((await runtime.identity.workspaceAccess(ctx.workspaceId)).mode === "locked") {
@@ -256,7 +259,7 @@ export async function handleMcpRequest(request: Request, runtime: AnyRuntime): P
       void server.close();
     }
   } catch (error) {
-    console.error("[mcpsuite-mcp] request failed:", error);
+    console.error(`[mcpsuite-mcp] request failed: ${describeFailure(error)}`);
     return json(500, { error: "internal" });
   }
 }

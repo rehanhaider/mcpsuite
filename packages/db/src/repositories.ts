@@ -289,7 +289,6 @@ const mapAudit = (r: Row<typeof t.auditEvents>): AuditEvent => ({
 const mapMcpClient = (r: Row<typeof t.mcpClients>): McpClient => ({
   id: r.id,
   name: r.name,
-  tokenPrefix: r.tokenPrefix,
   scopes: json<McpScope[]>(r.scopes, []),
   trust: r.trust as TrustProfile,
   createdByUserId: r.createdByUserId,
@@ -2470,12 +2469,15 @@ export function createPorts(db: Db, workspaceId: string): Ports {
 
   // --- MCP clients ------------------------------------------------------------------
 
+  /** Only OAuth agents of this workspace. Rows from removed API keys are neither shown nor changed. */
+  const oauthClients = and(eq(t.mcpClients.workspaceId, ws), eq(t.mcpClients.tokenPrefix, "oauth"));
+
   const mcpClientsPort: Ports["mcpClients"] = {
     async list() {
       return db
         .select()
         .from(t.mcpClients)
-        .where(eq(t.mcpClients.workspaceId, ws))
+        .where(oauthClients)
         .orderBy(desc(t.mcpClients.createdAt))
         .all()
         .map(mapMcpClient);
@@ -2484,12 +2486,12 @@ export function createPorts(db: Db, workspaceId: string): Ports {
       const r = db
         .select()
         .from(t.mcpClients)
-        .where(and(eq(t.mcpClients.workspaceId, ws), eq(t.mcpClients.id, id)))
+        .where(and(oauthClients, eq(t.mcpClients.id, id)))
         .get();
       return r ? mapMcpClient(r) : null;
     },
     async getByTokenHash(hash) {
-      const r = db.select().from(t.mcpClients).where(eq(t.mcpClients.tokenHash, hash)).get();
+      const r = db.select().from(t.mcpClients).where(and(oauthClients, eq(t.mcpClients.tokenHash, hash))).get();
       return r ? { ...mapMcpClient(r), workspaceId: r.workspaceId } : null;
     },
     async create(input) {
@@ -2500,7 +2502,7 @@ export function createPorts(db: Db, workspaceId: string): Ports {
           workspaceId: ws,
           name: input.name,
           tokenHash: input.tokenHash,
-          tokenPrefix: input.tokenPrefix,
+          tokenPrefix: "oauth",
           scopes: JSON.stringify(input.scopes),
           trust: input.trust,
           createdByUserId: input.createdByUserId,
@@ -2516,7 +2518,7 @@ export function createPorts(db: Db, workspaceId: string): Ports {
           ...(patch.scopes !== undefined ? { scopes: JSON.stringify(patch.scopes) } : {}),
           ...(patch.trust !== undefined ? { trust: patch.trust } : {}),
         })
-        .where(and(eq(t.mcpClients.workspaceId, ws), eq(t.mcpClients.id, id)))
+        .where(and(oauthClients, eq(t.mcpClients.id, id)))
         .run();
       const c = await this.get(id);
       if (!c) throw OpError.notFound("MCP client", id);
@@ -2525,7 +2527,7 @@ export function createPorts(db: Db, workspaceId: string): Ports {
     async revoke(id) {
       db.update(t.mcpClients)
         .set({ revokedAt: nowIso() })
-        .where(and(eq(t.mcpClients.workspaceId, ws), eq(t.mcpClients.id, id)))
+        .where(and(oauthClients, eq(t.mcpClients.id, id)))
         .run();
       const c = await this.get(id);
       if (!c) throw OpError.notFound("MCP client", id);
