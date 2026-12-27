@@ -3010,17 +3010,27 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
     },
     async update(id, patch) {
       return run(async (x) => {
-        await x
+        // Scopes only ever narrow. The caller's own check reads before this
+        // write, so the statement repeats it: when a concurrent update commits
+        // first, PostgreSQL re-evaluates the predicate against its result.
+        const stillGranted =
+          patch.scopes !== undefined
+            ? sql`${t.mcpClients.scopes} @> ${JSON.stringify(patch.scopes)}::jsonb`
+            : undefined;
+        const [r] = await x
           .update(t.mcpClients)
           .set({
             ...(patch.name !== undefined ? { name: patch.name } : {}),
             ...(patch.scopes !== undefined ? { scopes: patch.scopes } : {}),
             ...(patch.trust !== undefined ? { trust: patch.trust } : {}),
           })
-          .where(and(oauthClients, eq(t.mcpClients.id, uid(id))));
-        const c = await mcpClientsPort.get(id);
-        if (!c) throw OpError.notFound("MCP client", id);
-        return c;
+          .where(and(oauthClients, eq(t.mcpClients.id, uid(id)), stillGranted))
+          .returning();
+        if (r) return mapMcpClient(r);
+        if (!(await mcpClientsPort.get(id))) throw OpError.notFound("MCP client", id);
+        throw OpError.forbidden(
+          "Cannot add a scope this agent no longer has — connect it again to approve more access",
+        );
       });
     },
     async revoke(id) {
