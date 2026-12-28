@@ -93,6 +93,13 @@ full result. DSQL allows at most 1 MiB in a column that is not part of an index,
 2 MiB in a row ([AWS limits](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/CHAP_quotas.html)).
 SQLite and PostgreSQL do not have these limits.
 
+DSQL closes the connection if a message exceeds 10 MiB (`08P01`). That would prevent
+the CRM from recording a failed approval. Before each approval write, the DSQL adapter
+measures the UTF-8 bytes of the serialized JSON. It counts the request and preview
+together when creating the approval and the result when saving the outcome.
+It reserves 16 KiB of the message for the review note, other fields and protocol
+overhead. DSQL enforces the separate column and row limits.
+
 - A request that is too large is refused with a validation error. No approval is created.
 - A result that is too large makes the approval fail. The operation's changes and its
   audit event are undone, and the approval is saved as `failed` with one audit event and

@@ -320,6 +320,46 @@ describe("transaction rules", () => {
     });
   });
 
+  it("refuses approval JSON over the DSQL message budget before sending it, and never on PostgreSQL", async () => {
+    const budget = 10 * 1024 * 1024 - 16 * 1024;
+    /** An object that is exactly `bytes` long as UTF-8 JSON, filled with `char`. */
+    const json = (bytes: number, char: string) => {
+      const room = bytes - '{"data":""}'.length;
+      const size = Buffer.byteLength(JSON.stringify(char)) - 2;
+      return { data: char.repeat(Math.floor(room / size)) + "x".repeat(room % size) };
+    };
+    const actor = { actorType: "agent", actorUserId: null, actorClientId: OTHER, surface: "mcp_http" } as const;
+    const writes: Array<[string, (ports: PgPorts, bytes: number, char: string) => Promise<unknown>]> = [
+      // Neither value is over the budget alone.
+      ["insert into", (ports, bytes, char) =>
+        ports.pendingActions.create({
+          operation: "import.run", input: json(budget / 2, char), preview: json(bytes - budget / 2, char),
+          riskCategory: "bulk", actor, expiresAt: new Date().toISOString(),
+        })],
+      ["update", (ports, bytes, char) =>
+        ports.pendingActions.setStatus(OTHER, { status: "approved", reviewNote: "Fine", result: json(bytes, char) })],
+    ];
+    // One byte each; two UTF-8 bytes; one character that JSON escapes to two.
+    for (const char of ["x", "é", '"']) {
+      for (const [statement, write] of writes) {
+        for (const [dsql, bytes, sent] of [[true, budget, 1], [true, budget + 1, 0], [false, budget + 1, 1]] as const) {
+          const { db, count } = fake({ dsql });
+          // The recording pool returns no row, so a write that was sent may still fail afterwards.
+          const error = await write(createPgPorts(db, WS), bytes, char).catch((e: unknown) => e);
+          const label = `${statement} of ${bytes} bytes of ${char} on ${dsql ? "DSQL" : "PostgreSQL"}`;
+          expect(count(statement), label).toBe(sent);
+          if (sent === 0) {
+            expect(toErrorPayload(error), label).toEqual({
+              code: "validation",
+              message: expect.stringMatching(/too large for approval.*smaller batches/),
+              details: { reason: "storage_size_limit" },
+            });
+          }
+        }
+      }
+    }
+  });
+
   it("reruns nothing else: other errors, or any error on PostgreSQL", async () => {
     const cases: Array<[boolean, string]> = [[true, "23505"], [true, "40P01"], [true, "57P01"], [false, "40001"]];
     for (const [dsql, code] of cases) {
@@ -753,8 +793,8 @@ function databaseCases(harness: Harness): void {
       (await query("SELECT name FROM crm.companies WHERE workspace_id = $1 ORDER BY name", [ws])).map((r) => r.name);
 
     /** An agent asks for `operation`, whose handler counts its runs from here on. */
-    const request = async (operation: string, input: unknown): Promise<string> => {
-      counting = buildCatalog({ csv: csvServices });
+    const request = async (operation: string, input: unknown, csv = csvServices): Promise<string> => {
+      counting = buildCatalog({ csv });
       const target = counting.get(operation)!;
       counting.set(operation, {
         ...target,
@@ -786,6 +826,32 @@ function databaseCases(harness: Harness): void {
       expect(await events("export.csv")).toHaveLength(1);
       expect(await events("pendingAction.approve")).toMatchObject([{ entityId: id, summary: "Approved and executed export.csv" }]);
       expect(executions).toBe(1);
+    });
+
+    it("a result over the message limit fails the approval once; a direct export still works", async () => {
+      // Under 10 Mi characters, but over 10 MiB as UTF-8. PostgreSQL would store it.
+      const csv = "Name\n" + "é".repeat(6 * 1024 * 1024);
+      const id = await request("export.csv", { entityType: "company" }, { ...csvServices, stringify: () => csv });
+      const error = {
+        code: "validation",
+        message: "The export is too large to save for approval, so it was not completed. Ask an authorized person to export it directly.",
+      };
+      expect(await run(owner, "pendingAction.approve", { id, note: "Reviewed" })).toEqual({ status: "error", error });
+      expect(await run(owner, "pendingAction.approve", { id })).toEqual({
+        status: "error", error: { code: "validation", message: "Action is already failed" },
+      });
+      expect(executions).toBe(1);
+      expect(await events("export.csv")).toEqual([]);
+      expect(await events("pendingAction.approve")).toMatchObject([
+        { entityId: id, summary: "Approved export.csv but execution FAILED", meta: { error } },
+      ]);
+      expect(ok(await run(agent, "pendingAction.getOwnTask", { id }))).toMatchObject({
+        status: "failed", result: { error }, reviewedByUserId: owner.userId, reviewNote: "Reviewed",
+      });
+
+      const direct = ok(await run(owner, "export.csv", { entityType: "company" }));
+      expect(direct.csv === csv).toBe(true); // toBe would print all of it on failure
+      expect(await events("export.csv")).toHaveLength(1);
     });
 
     // DSQL has no DO blocks, so a server error can be raised only on the stand-in.

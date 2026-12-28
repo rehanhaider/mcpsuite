@@ -104,7 +104,7 @@ import {
   type WorkspaceSettings,
 } from "@mcpsuite/core";
 import * as t from "./schema.ts";
-import { inPgNestedTransaction, inPgTransaction } from "./tx.ts";
+import { inPgNestedTransaction, inPgTransaction, isDsql } from "./tx.ts";
 import { createPgIdentity, purgeIssuerIdentity } from "./identity.ts";
 
 // ---------------------------------------------------------------------------
@@ -2782,6 +2782,23 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
 
   // --- pending actions ----------------------------------------------------------
 
+  /**
+   * Aurora DSQL drops the connection (08P01) on a message over 10 MiB, so the
+   * failure could not be recorded. Refuse the JSON first, keeping 16 KiB for
+   * the 2,000-character review note, the other values and protocol framing.
+   * The database still enforces its smaller column and row limits itself.
+   */
+  const assertFitsMessage = (...json: unknown[]): void => {
+    if (!isDsql(db)) return;
+    const bytes = json.reduce<number>((n, v) => n + (v == null ? 0 : Buffer.byteLength(JSON.stringify(v))), 0);
+    if (bytes > 10 * 1024 * 1024 - 16 * 1024) {
+      throw OpError.validation(
+        "This request is too large for approval, so it was not saved. Split it into smaller batches, then try again.",
+        { reason: "storage_size_limit" },
+      );
+    }
+  };
+
   const pendingPort: AsyncPort<Ports["pendingActions"]> = {
     async list(status) {
       return run(async (x) => {
@@ -2829,6 +2846,7 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
       });
     },
     async create(input) {
+      assertFitsMessage(input.input, input.preview);
       return run(async (x) => {
         const id = newId();
         await x.insert(t.pendingActions).values({
@@ -2849,6 +2867,7 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
       });
     },
     async setStatus(id, patch) {
+      assertFitsMessage(patch.result);
       return run(async (x) => {
         await x
           .update(t.pendingActions)
