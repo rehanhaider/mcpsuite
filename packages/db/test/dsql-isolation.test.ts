@@ -215,6 +215,19 @@ describe("transaction rules", () => {
     });
     expect([outer.mock.calls.length, inner.mock.calls.length, count("begin")]).toEqual([2, 2, 2]);
   });
+
+  it("serializes code issue and sign-in on the user row on DSQL, by advisory lock on PostgreSQL", async () => {
+    const user = { user_id: OTHER, workspace_id: WS, email: "a@dsql.test", status: "active", auth_subject: "acct_1", disabled_at: null };
+    for (const dsql of [true, false]) {
+      const { db, count } = fake({ dsql, answer: (t) => (/FROM crm\.(users|identity_by_email)/.test(t) ? [user] : undefined) });
+      const identity = createPgIdentity(db);
+      const locks = () => [count("for update"), count("pg_advisory")];
+      await identity.issueCode(WS, OTHER, "setup");
+      expect(locks()).toEqual(dsql ? [1, 0] : [0, 1]);
+      await identity.resolveAuthSuccess(user.email);
+      expect(locks()).toEqual(dsql ? [2, 0] : [0, 2]);
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -467,6 +480,23 @@ function databaseCases(harness: Harness): void {
       expect(results.find((r) => r.status === "rejected")).toMatchObject({ reason: { code: "conflict" } });
       expect(await query("SELECT id FROM crm.auth_codes WHERE user_id = $1 AND used_at IS NULL", [user.id])).toHaveLength(1);
     });
+
+    // PostgreSQL cannot show this one: there, a row that was only locked does
+    // not fail the next transaction, and no earlier code makes them conflict.
+    if (live) {
+      it("two first code issues leave one live code", async () => {
+        const identity = createPgIdentity(app.db);
+        const user = await newMember(ports);
+        const together = barrier(2);
+        const issue = () =>
+          identity.withTransaction(async () => {
+            await together();
+            return identity.issueCode(ws, user.id, "setup");
+          });
+        await Promise.all([issue(), issue()]);
+        expect(await query("SELECT id FROM crm.auth_codes WHERE user_id = $1 AND used_at IS NULL", [user.id])).toHaveLength(1);
+      });
+    }
 
     it("two first sign-ins agree on one subject, with and without a user", async () => {
       const invited = (await newMember(ports)).email;
