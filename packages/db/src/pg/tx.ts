@@ -117,7 +117,12 @@ function limitError(error: unknown): OpError | undefined {
         "If you are deleting something many records use, remove it from some of those records first.",
     );
   }
-  return OpError.validation("This request exceeds a database limit, so it was not saved. Make the request smaller, then try again.");
+  // One value or row is too large to store, whatever else the transaction does.
+  const tooLargeToStore = /\bmaximum (column|row) size exceeded\b/i.test(String(limit.message));
+  return OpError.validation(
+    "This request exceeds a database limit, so it was not saved. Make the request smaller, then try again.",
+    tooLargeToStore ? { reason: "storage_size_limit" } : undefined,
+  );
 }
 
 /** Run fn, remembering a serialization failure for the outermost transaction. */

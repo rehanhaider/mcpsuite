@@ -163,7 +163,11 @@ export function createPgHostingStore(db: PgDb, options: { identity?: IdentitySto
       inTx(null, async (x) => {
         const [row] = await rows<{ reg: string | null }>(x, sql`SELECT to_regclass('hosting.workspace_access')::text AS reg`);
         if (!row?.reg) {
-          throw new Error("The PostgreSQL database has no hosting schema: apply packages/db/src/pg/schema.sql first");
+          throw new Error(
+            dsql
+              ? "The Aurora DSQL database has no hosting schema: apply packages/db/src/pg/schema.dsql.sql first"
+              : "The PostgreSQL database has no hosting schema: apply packages/db/src/pg/schema.sql first",
+          );
         }
       }),
     schemaVersion: () =>

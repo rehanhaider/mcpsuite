@@ -24,9 +24,10 @@ import { readFileSync } from "node:fs";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { buildCatalog, newId, OpError, runOperation, toErrorPayload } from "@mcpsuite/core";
+import { buildCatalog, newId, OpError, runOperation, toErrorPayload, type RequestContext } from "@mcpsuite/core";
 import { AUTH_CODE_ISSUE_MAX, authSubjectKey, joinAuthKey } from "../src/openauth.ts";
 import { connectDsql } from "../src/pg/dsql.ts";
+import { createPgHostingStore } from "../src/pg/hosting.ts";
 import { createPgIdentity } from "../src/pg/identity.ts";
 import {
   connectPg,
@@ -98,6 +99,12 @@ describe("transaction rules", () => {
   it("marks only the handle it was given", () => {
     const [dsql, pg] = [fake({ dsql: true }), fake({ dsql: false })];
     expect([isDsql(dsql.db), isDsql(pg.db)]).toEqual([true, false]);
+  });
+
+  it("hosting control names the database and schema file to apply when its schema is missing", async () => {
+    const missing = (dsql: boolean) => createPgHostingStore(fake({ dsql, answer: (t) => (t.includes("to_regclass") ? [{ reg: null }] : undefined) }).db).ensureSchema();
+    await expect(missing(true)).rejects.toThrow("The Aurora DSQL database has no hosting schema: apply packages/db/src/pg/schema.dsql.sql first");
+    await expect(missing(false)).rejects.toThrow("The PostgreSQL database has no hosting schema: apply packages/db/src/pg/schema.sql first");
   });
 
   it("binds with the RLS setting alone on PostgreSQL, and the workspace row alone on DSQL", async () => {
@@ -233,12 +240,14 @@ describe("transaction rules", () => {
   describe("SQLSTATE 54000", () => {
     const tooMuch = /too much data at once.*smaller batches.*smaller CSV files.*remove it from some of those records/;
     const otherLimit = /exceeds a database limit/;
-    const limits: Array<[string, RegExp]> = [
-      ["transaction row limit exceeded", tooMuch],
-      ["transaction size limit 10mb exceeded", tooMuch],
-      ["maximum row size exceeded", otherLimit],
-      ["maximum column size exceeded", otherLimit],
-      ["transaction age limit of 300s exceeded", otherLimit],
+    // Only a value or row that can never be stored carries a reason.
+    const tooLargeToStore = { details: { reason: "storage_size_limit" } };
+    const limits: Array<[string, RegExp, { details?: Record<string, unknown> }]> = [
+      ["transaction row limit exceeded", tooMuch, {}],
+      ["transaction size limit 10mb exceeded", tooMuch, {}],
+      ["maximum row size exceeded", otherLimit, tooLargeToStore],
+      ["maximum column size exceeded", otherLimit, tooLargeToStore],
+      ["transaction age limit of 300s exceeded", otherLimit, {}],
     ];
     // The value names a limit too: only the driver's message may decide.
     const value = "secret: transaction row limit exceeded";
@@ -251,14 +260,14 @@ describe("transaction rules", () => {
     ];
 
     it("becomes a validation error on DSQL, without a retry or any database detail", async () => {
-      for (const [message, expected] of limits) {
+      for (const [message, expected, details] of limits) {
         for (const [name, failing, run] of sources) {
           const raw = sqlState("54000", message);
           const { db, count } = fake({ dsql: true, answer: (t) => (t === failing ? raw : undefined) });
           const error = await run(db, raw).catch((e: unknown) => e);
           const label = `${message} from ${name}`;
           expect(error, label).toBeInstanceOf(OpError);
-          expect(toErrorPayload(error), label).toEqual({ code: "validation", message: expect.stringMatching(expected) });
+          expect(toErrorPayload(error), label).toEqual({ code: "validation", message: expect.stringMatching(expected), ...details });
           expect((error as Error).message, label).not.toMatch(/54000|select|commit|secret|exceeded/i);
           expect((error as Error).cause, label).toBeUndefined();
           expect(count("begin"), label).toBe(1);
@@ -268,7 +277,7 @@ describe("transaction rules", () => {
 
     it("reaches a parent that catches it from a savepoint, which can still commit", async () => {
       for (const dsql of [true, false]) {
-        for (const [message, expected] of limits) {
+        for (const [message, expected, details] of limits) {
           const raw = sqlState("54000", message);
           const { db, sent } = fake({ dsql, answer: (t) => (t === "select $1" ? raw : undefined) });
           let caught: unknown;
@@ -290,7 +299,7 @@ describe("transaction rules", () => {
             "commit",
           ]);
           if (dsql) {
-            expect(toErrorPayload(caught), label).toEqual({ code: "validation", message: expect.stringMatching(expected) });
+            expect(toErrorPayload(caught), label).toEqual({ code: "validation", message: expect.stringMatching(expected), ...details });
             expect((caught as Error).message, label).not.toMatch(/54000|select|savepoint|secret|exceeded/i);
             expect((caught as Error).cause, label).toBeUndefined();
           } else {
@@ -727,6 +736,156 @@ function databaseCases(harness: Harness): void {
       expect(made.map((c) => c.displayId).sort()).toEqual([1, 2]);
       expect(await query("SELECT 1 FROM crm.companies WHERE workspace_id = $1", [ws])).toHaveLength(2);
     });
+  });
+
+  describe("saving an approved result", () => {
+    let ws: string;
+    let ports: PgPorts;
+    let owner: RequestContext;
+    let agent: RequestContext;
+    let executions: number;
+    let counting: ReturnType<typeof buildCatalog>;
+
+    const run = (ctx: RequestContext, name: string, input: unknown, through: PgPorts = ports) =>
+      runOperation(counting, through, ctx, name, input);
+    const events = async (operation: string) => (await ports.audit.list({ operation, limit: 50, offset: 0 })).items;
+    const companyNames = async () =>
+      (await query("SELECT name FROM crm.companies WHERE workspace_id = $1 ORDER BY name", [ws])).map((r) => r.name);
+
+    /** An agent asks for `operation`, whose handler counts its runs from here on. */
+    const request = async (operation: string, input: unknown): Promise<string> => {
+      counting = buildCatalog({ csv: csvServices });
+      const target = counting.get(operation)!;
+      counting.set(operation, {
+        ...target,
+        handler: (op, parsed) => {
+          executions += 1;
+          return target.handler(op, parsed);
+        },
+      });
+      const requested = await run(agent, operation, input);
+      if (requested.status !== "pending_approval") throw new Error(JSON.stringify(requested));
+      return requested.pendingActionId;
+    };
+
+    beforeEach(async () => {
+      ws = await newWorkspace("Approvals");
+      ports = createPgPorts(app.db, ws);
+      const { user, client } = await inPgTransaction(app.db, ws, () => seed(ports, "Alpha"));
+      owner = context(ws, user.id);
+      agent = { ...owner, actorType: "agent", clientId: client.id, trust: "review_risky_actions", surface: "mcp_http" };
+      executions = 0;
+    });
+
+    it("keeps the full result of an export that fits", async () => {
+      const id = await request("export.csv", { entityType: "company" });
+      const { pendingAction, result } = ok(await run(owner, "pendingAction.approve", { id, note: "Fine" }));
+      expect(result).toMatchObject({ entityType: "company", rowCount: 1, csv: expect.stringContaining("Alpha company") });
+      expect(pendingAction).toMatchObject({ status: "approved", reviewedByUserId: owner.userId, reviewNote: "Fine", result: { data: result } });
+      expect(await ports.pendingActions.get(id)).toEqual(pendingAction);
+      expect(await events("export.csv")).toHaveLength(1);
+      expect(await events("pendingAction.approve")).toMatchObject([{ entityId: id, summary: "Approved and executed export.csv" }]);
+      expect(executions).toBe(1);
+    });
+
+    // DSQL has no DO blocks, so a server error can be raised only on the stand-in.
+    if (!live) {
+      const columnLimit = "maximum column size exceeded";
+      /** Ports whose write of an approved result makes the server fail with `code`, `times` times. */
+      const refusing = (code: string, message = "secret driver detail", times = Infinity): PgPorts => ({
+        ...ports,
+        pendingActions: {
+          ...ports.pendingActions,
+          setStatus: async (id, patch) => {
+            const saved = await ports.pendingActions.setStatus(id, patch);
+            if (patch.status === "approved" && times-- > 0) {
+              const raise = `DO $$ BEGIN RAISE EXCEPTION '${message}' USING ERRCODE = '${code}'; END $$`;
+              const error = await inPgTransaction(app.db, ws, (x) => x.execute(sql.raw(raise))).catch((e: unknown) => e);
+              expect(error).toMatchObject({ cause: { code } }); // wrapped by Drizzle, as a real one is
+              throw error;
+            }
+            return saved;
+          },
+        },
+      });
+
+      const tooLarge: Array<[string, unknown, string]> = [
+        ["export.csv", { entityType: "company" },
+          "The export is too large to save for approval, so it was not completed. Ask an authorized person to export it directly."],
+        ["import.run", { csv: "Company\nImported one\nImported two\n" },
+          "The result is too large to save for approval, so no changes were made. Make the request smaller, then ask for approval again."],
+      ];
+      for (const [operation, input, message] of tooLarge) {
+        it(`a result over the limit fails the approval once and undoes ${operation}`, async () => {
+          const id = await request(operation, input);
+          const error = { code: "validation", message };
+          const full = refusing("54000", columnLimit);
+          expect(await run(owner, "pendingAction.approve", { id, note: "Reviewed" }, full)).toEqual({ status: "error", error });
+
+          expect(await ports.pendingActions.get(id)).toMatchObject({
+            status: "failed", result: { error }, reviewedByUserId: owner.userId, reviewNote: "Reviewed",
+          });
+          const failure = { entityId: id, summary: `Approved ${operation} but execution FAILED`, meta: { error } };
+          expect(await events("pendingAction.approve")).toMatchObject([failure]);
+          expect(await events(operation)).toEqual([]);
+          expect(await companyNames()).toEqual(["Alpha company"]);
+
+          expect(await run(owner, "pendingAction.approve", { id }, full)).toEqual({
+            status: "error", error: { code: "validation", message: "Action is already failed" },
+          });
+          expect(executions).toBe(1);
+          expect(await events("pendingAction.approve")).toHaveLength(1);
+        });
+      }
+
+      it("an operation's own validation error keeps its message", async () => {
+        const id = await request("import.run", { csv: "Company\n\n" });
+        const error = { code: "validation", message: "Nothing importable in this CSV" };
+        expect(await run(owner, "pendingAction.approve", { id }, refusing("54000", columnLimit))).toEqual({ status: "error", error });
+        expect(await ports.pendingActions.get(id)).toMatchObject({ status: "failed", result: { error } });
+      });
+
+      it("a limit that is not about the result's size keeps its error and leaves the action pending", async () => {
+        const id = await request("export.csv", { entityType: "company" });
+        expect(await run(owner, "pendingAction.approve", { id }, refusing("54000", "transaction age limit of 300s exceeded"))).toEqual({
+          status: "error",
+          error: { code: "validation", message: "This request exceeds a database limit, so it was not saved. Make the request smaller, then try again." },
+        });
+        expect(await ports.pendingActions.get(id)).toMatchObject({ status: "pending", result: null, reviewedByUserId: null });
+        expect([await events("pendingAction.approve"), await events("export.csv")]).toEqual([[], []]);
+
+        expect(ok(await run(owner, "pendingAction.approve", { id })).pendingAction.status).toBe("approved");
+      });
+
+      it("any other storage failure leaves the action pending, to be approved again", async () => {
+        const id = await request("import.run", { csv: "Company\nImported one\n" });
+        const log = vi.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          expect(await run(owner, "pendingAction.approve", { id }, refusing("53100"))).toEqual({
+            status: "error", error: { code: "internal", message: "An internal error occurred", reference: expect.any(String) },
+          });
+          expect(log).toHaveBeenCalledOnce();
+        } finally {
+          log.mockRestore();
+        }
+        expect(await ports.pendingActions.get(id)).toMatchObject({ status: "pending", result: null, reviewedByUserId: null });
+        expect([await events("pendingAction.approve"), await events("import.run")]).toEqual([[], []]);
+        expect(await companyNames()).toEqual(["Alpha company"]);
+
+        expect(ok(await run(owner, "pendingAction.approve", { id })).pendingAction.status).toBe("approved");
+        expect(await companyNames()).toEqual(["Alpha company", "Imported one"]);
+      });
+
+      it("a conflict while saving the result reruns the whole approval", async () => {
+        const id = await request("import.run", { csv: "Company\nImported one\n" });
+        const { result } = ok(await run(owner, "pendingAction.approve", { id }, refusing("40001", "conflict", 1)));
+        expect(executions).toBe(2);
+        expect(await ports.pendingActions.get(id)).toMatchObject({ status: "approved", result: { data: result } });
+        expect(await events("pendingAction.approve")).toMatchObject([{ summary: "Approved and executed import.run" }]);
+        expect(await events("import.run")).toHaveLength(1);
+        expect(await companyNames()).toEqual(["Alpha company", "Imported one"]);
+      });
+    }
   });
 
   describe("a workspace being deleted", () => {

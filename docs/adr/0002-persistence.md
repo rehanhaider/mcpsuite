@@ -86,6 +86,23 @@ and the adapter runs it again from the start. It makes at most eight attempts in
 total, with a random wait of up to one second between them. If all eight fail, nothing
 is saved and the caller gets a `conflict` error marked `retryable`.
 
+### Large approval requests and results on Aurora DSQL
+
+An approval record stores the agent's request, its preview and, once approved, the
+full result. DSQL allows at most 1 MiB in a column that is not part of an index, and
+2 MiB in a row ([AWS limits](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/CHAP_quotas.html)).
+SQLite and PostgreSQL do not have these limits.
+
+- A request that is too large is refused with a validation error. No approval is created.
+- A result that is too large makes the approval fail. The operation's changes and its
+  audit event are undone, and the approval is saved as `failed` with one audit event and
+  a message that says what to do. It is not run again. A result is never shortened.
+
+A CSV export is the likely case, because its result holds the whole file. There is no
+fixed number of rows that fits: it depends on how much data each record holds. For a
+larger export, an authorized person runs it directly. A direct export needs no approval,
+so its result is not stored.
+
 ### Deleting a workspace on Aurora DSQL
 
 SQLite and PostgreSQL delete a workspace in one transaction. The row and size limits
