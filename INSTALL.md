@@ -117,6 +117,13 @@ application's own workspace filter. See
 [the database decision](docs/adr/0002-persistence.md) for what was tested and how
 isolation works.
 
+DSQL also limits one write to
+[3,000 table rows and 10 MiB](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/CHAP_quotas.html).
+One CSV line can use several rows, and deleting a tag uses one for every record that
+has it. A write over the limit saves nothing: import smaller CSV files, or remove the
+tag from some records first. See
+[limits on ordinary changes](docs/adr/0002-persistence.md#limits-on-ordinary-changes-on-aurora-dsql).
+
 You need a source checkout with its dependencies installed, a DSQL cluster, and
 AWS credentials from the standard credential chain, such as `AWS_PROFILE`.
 

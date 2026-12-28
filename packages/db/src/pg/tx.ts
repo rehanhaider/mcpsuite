@@ -28,8 +28,15 @@
  *
  * Aurora DSQL never waits on a lock. The loser of a conflict fails with
  * SQLSTATE 40001, usually at COMMIT, and the outermost transaction runs again
- * from the start. Everything passed to inPgTransaction must therefore do
- * database work only; email and other effects belong after it returns.
+ * from the start, up to DSQL_MAX_ATTEMPTS times. Everything passed to
+ * inPgTransaction must therefore do database work only; email and other
+ * effects belong after it returns.
+ *
+ * Aurora DSQL also limits the rows and bytes one transaction may change, with
+ * SQLSTATE 54000. Running it again cannot help, so that is never retried. The
+ * outermost transaction reports both as an OpError the caller can act on. A
+ * savepoint reports the limit too, because its caller may catch the error and
+ * record it, as approving a pending action does.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { sql } from "drizzle-orm";
@@ -68,16 +75,49 @@ export function isDsql(db: PgDb): boolean {
   return dsqlHandles.has(db);
 }
 
-const DSQL_MAX_ATTEMPTS = 3;
+/** Runs of one transaction, the first included. Same as ./dsql-delete.ts. */
+const DSQL_MAX_ATTEMPTS = 8;
+
+interface DriverError {
+  code?: unknown;
+  message?: unknown;
+  cause?: unknown;
+}
 
 /** Drizzle wraps driver errors, so the SQLSTATE may sit on any cause. */
-function isSerializationFailure(error: unknown): boolean {
-  let current = error as { code?: unknown; cause?: unknown } | null | undefined;
+function findSqlState(error: unknown, code: string): DriverError | undefined {
+  let current = error as DriverError | null | undefined;
   for (let depth = 0; current && depth < 8; depth += 1) {
-    if (current.code === "40001") return true;
+    if (current.code === code) return current;
     current = current.cause as typeof current;
   }
-  return false;
+  return undefined;
+}
+
+const isSerializationFailure = (error: unknown): boolean => findSqlState(error, "40001") !== undefined;
+
+/** What the caller sees when every attempt lost a conflict. */
+const conflictError = (): OpError =>
+  new OpError("conflict", "Other changes kept conflicting with this request, so it was not saved. Wait a moment, then try again.", {
+    retryable: true,
+  });
+
+/**
+ * What the caller sees when DSQL refuses a transaction with 54000, or
+ * undefined for any other error. Only the driver's own message tells the
+ * transaction limits from the rest (column size, transaction age, ...);
+ * Drizzle's wrapper quotes the statement and its values, so it is not read.
+ */
+function limitError(error: unknown): OpError | undefined {
+  const limit = findSqlState(error, "54000");
+  if (!limit) return undefined;
+  if (/\btransaction (row|size) limit\b/i.test(String(limit.message))) {
+    return OpError.validation(
+      "This request changes too much data at once, so it was not saved. Split it into smaller batches, such as smaller CSV files. " +
+        "If you are deleting something many records use, remove it from some of those records first.",
+    );
+  }
+  return OpError.validation("This request exceeds a database limit, so it was not saved. Make the request smaller, then try again.");
 }
 
 /** Run fn, remembering a serialization failure for the outermost transaction. */
@@ -144,9 +184,9 @@ async function openTransaction<T>(db: PgDb, workspaceId: string | null, fn: (x: 
       if (!dsql) throw error;
       // A later statement may have failed only because of the conflict.
       const conflict = attempt.conflict ?? (isSerializationFailure(error) ? error : undefined);
-      if (conflict === undefined) throw error;
-      if (tries >= DSQL_MAX_ATTEMPTS) throw conflict;
-      await new Promise((resolve) => setTimeout(resolve, 20 * tries + Math.random() * 50));
+      if (conflict === undefined) throw limitError(error) ?? error;
+      if (tries >= DSQL_MAX_ATTEMPTS) throw conflictError();
+      await new Promise((resolve) => setTimeout(resolve, Math.random() * Math.min(1_000, 25 * 2 ** tries)));
     }
   }
 }
@@ -186,6 +226,9 @@ export function inPgNestedTransaction<T>(db: PgDb, workspaceId: string | null, f
     ).transaction((sp) => {
       scoped = { x: sp as PgDb, attempt, bound: ambient.bound };
       return store.run(scoped, () => noting(attempt, () => fn(scoped.x)));
+    }).catch((error: unknown) => {
+      // Already rolled back to the savepoint.
+      throw (isDsql(db) ? limitError(error) : undefined) ?? error;
     });
     // Released: a binding made inside now holds for the outer scope too. A
     // rollback undid it, so the outer scope would enter the workspace again.

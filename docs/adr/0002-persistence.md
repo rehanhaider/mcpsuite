@@ -59,10 +59,37 @@ string or other host is refused.
 - The token signer, `@aws-sdk/dsql-signer`, is an optional dependency. It is
   loaded only for a `dsql://` URL.
 
+### Limits on ordinary changes on Aurora DSQL
+
+One write transaction can change at most 3,000 table rows and 10 MiB of data
+([AWS limits](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/CHAP_quotas.html)).
+SQLite and PostgreSQL have no such limits. Ordinary operations are not split to fit:
+each is still saved together or not at all.
+
+Table rows are not the same as CRM records:
+
+- One line of an imported CSV can add a company, a person, the link between them, a
+  lead, the lead's tag and a note. Each is at least one row, so a CSV reaches the
+  limit well before 3,000 lines. How many lines fit depends on the data.
+- Deleting a tag also deletes one row for each record that has the tag.
+
+A transaction over either limit saves nothing and is not retried. The adapter turns
+the database error into a validation error that asks for less data at once:
+
+- Split a large CSV into smaller files and import them one at a time.
+- Before deleting a widely used tag, remove it from some of its records.
+  `tag.remove` takes one record per request.
+- Select fewer records for a bulk action.
+
+DSQL does not wait for locks. When two transactions change the same data, one fails
+and the adapter runs it again from the start. It makes at most eight attempts in
+total, with a random wait of up to one second between them. If all eight fail, nothing
+is saved and the caller gets a `conflict` error marked `retryable`.
+
 ### Deleting a workspace on Aurora DSQL
 
-SQLite and PostgreSQL delete a workspace in one transaction. A DSQL transaction can
-change at most 3,000 rows, so hosting control deletes in steps there:
+SQLite and PostgreSQL delete a workspace in one transaction. The row and size limits
+above rule that out on DSQL, so hosting control deletes in steps there:
 
 1. The first request freezes the workspace and answers `202`. Its users are locked
    out, and the freeze cannot be undone.

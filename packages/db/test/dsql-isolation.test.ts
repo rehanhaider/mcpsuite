@@ -24,7 +24,7 @@ import { readFileSync } from "node:fs";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { buildCatalog, newId, runOperation } from "@mcpsuite/core";
+import { buildCatalog, newId, OpError, runOperation, toErrorPayload } from "@mcpsuite/core";
 import { AUTH_CODE_ISSUE_MAX, authSubjectKey, joinAuthKey } from "../src/openauth.ts";
 import { connectDsql } from "../src/pg/dsql.ts";
 import { createPgIdentity } from "../src/pg/identity.ts";
@@ -172,15 +172,147 @@ describe("transaction rules", () => {
     }
   });
 
-  it("gives up after three attempts with the conflict itself", async () => {
-    const { db, count } = fake({ dsql: true, answer: (t) => (t === "commit" ? sqlState("40001") : undefined) });
-    const error = await inPgTransaction(db, WS, async () => {}).catch((e: unknown) => e);
-    expect(error).toMatchObject({ cause: { code: "40001" } }); // wrapped by Drizzle
-    expect(count("begin")).toBe(3);
+  /** Run with a fixed Math.random and no real waiting; returns the outcome and the waits between attempts. */
+  async function contend(random: number, run: (began: () => void) => Promise<unknown>) {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.spyOn(Math, "random").mockReturnValue(random);
+    try {
+      const begins: number[] = [];
+      const outcome = run(() => begins.push(Date.now())).catch((e: unknown) => e);
+      await vi.runAllTimersAsync();
+      return { outcome: await outcome, waits: begins.slice(1).map((at, i) => at - begins[i]!) };
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  }
+
+  it("waits up to a doubling, capped time between attempts, and succeeds on the eighth", async () => {
+    const caps = [50, 100, 200, 400, 800, 1_000, 1_000];
+    for (const random of [0, 0.5, 1]) {
+      const { outcome, waits } = await contend(random, (began) => {
+        let failures = 7;
+        const { db } = fake({
+          dsql: true,
+          answer: (t) => {
+            if (t === "begin") began();
+            return t === "commit" && failures-- > 0 ? sqlState("40001") : undefined;
+          },
+        });
+        return inPgTransaction(db, WS, async () => "done");
+      });
+      expect(outcome).toBe("done");
+      expect(waits).toEqual(caps.map((cap) => cap * random));
+    }
+  });
+
+  it("gives up after eight attempts with a retryable conflict that quotes nothing", async () => {
+    const conflict = () => sqlState("40001", "change conflicts with another transaction (OC000)");
+    const cases: Array<[string, string, (db: PgDb) => Promise<unknown>]> = [
+      ["at COMMIT", "commit", (db) => inPgTransaction(db, WS, async () => {})],
+      ["in a statement", "select $1", (db) => inPgTransaction(db, WS, (x) => x.execute(sql`select ${"secret"}`))],
+      ["caught by the caller", "select $1", (db) =>
+        inPgTransaction(db, WS, async () => {
+          await inPgNestedTransaction(db, WS, (x) => x.execute(sql`select ${"secret"}`)).catch(() => {});
+        })],
+    ];
+    for (const [name, failing, run] of cases) {
+      const { db, count } = fake({ dsql: true, answer: (t) => (t === failing ? conflict() : undefined) });
+      const { outcome } = await contend(0.5, () => run(db));
+      expect(outcome, name).toBeInstanceOf(OpError);
+      expect(toErrorPayload(outcome), name).toEqual({
+        code: "conflict",
+        message: "Other changes kept conflicting with this request, so it was not saved. Wait a moment, then try again.",
+        details: { retryable: true },
+      });
+      expect((outcome as Error).cause, name).toBeUndefined();
+      expect([count("begin"), count("commit")], name).toEqual([8, failing === "commit" ? 8 : 0]);
+    }
+  });
+
+  describe("SQLSTATE 54000", () => {
+    const tooMuch = /too much data at once.*smaller batches.*smaller CSV files.*remove it from some of those records/;
+    const otherLimit = /exceeds a database limit/;
+    const limits: Array<[string, RegExp]> = [
+      ["transaction row limit exceeded", tooMuch],
+      ["transaction size limit 10mb exceeded", tooMuch],
+      ["maximum row size exceeded", otherLimit],
+      ["maximum column size exceeded", otherLimit],
+      ["transaction age limit of 300s exceeded", otherLimit],
+    ];
+    // The value names a limit too: only the driver's message may decide.
+    const value = "secret: transaction row limit exceeded";
+    const sources: Array<[string, string | null, (db: PgDb, raw: Error) => Promise<unknown>]> = [
+      ["a statement", "select $1", (db) => inPgTransaction(db, WS, (x) => x.execute(sql`select ${value}`))],
+      ["a nested statement", "select $1", (db) =>
+        inPgTransaction(db, WS, () => inPgNestedTransaction(db, WS, (x) => x.execute(sql`select ${value}`)))],
+      ["COMMIT", "commit", (db) => inPgTransaction(db, WS, async () => {})],
+      ["an unwrapped driver error", null, (db, raw) => inPgTransaction(db, WS, async () => { throw raw; })],
+    ];
+
+    it("becomes a validation error on DSQL, without a retry or any database detail", async () => {
+      for (const [message, expected] of limits) {
+        for (const [name, failing, run] of sources) {
+          const raw = sqlState("54000", message);
+          const { db, count } = fake({ dsql: true, answer: (t) => (t === failing ? raw : undefined) });
+          const error = await run(db, raw).catch((e: unknown) => e);
+          const label = `${message} from ${name}`;
+          expect(error, label).toBeInstanceOf(OpError);
+          expect(toErrorPayload(error), label).toEqual({ code: "validation", message: expect.stringMatching(expected) });
+          expect((error as Error).message, label).not.toMatch(/54000|select|commit|secret|exceeded/i);
+          expect((error as Error).cause, label).toBeUndefined();
+          expect(count("begin"), label).toBe(1);
+        }
+      }
+    });
+
+    it("reaches a parent that catches it from a savepoint, which can still commit", async () => {
+      for (const dsql of [true, false]) {
+        for (const [message, expected] of limits) {
+          const raw = sqlState("54000", message);
+          const { db, sent } = fake({ dsql, answer: (t) => (t === "select $1" ? raw : undefined) });
+          let caught: unknown;
+          const result = await inPgTransaction(db, null, async (x) => {
+            await inPgNestedTransaction(db, null, (sp) => sp.execute(sql`select ${value}`)).catch((e: unknown) => {
+              caught = e;
+            });
+            await x.execute(sql`select 'failure recorded'`);
+            return "committed";
+          });
+          const label = `${message} on ${dsql ? "DSQL" : "PostgreSQL"}`;
+          expect(result, label).toBe("committed");
+          expect(sent, label).toEqual([
+            "begin",
+            expect.stringMatching(/^savepoint /),
+            "select $1",
+            expect.stringMatching(/^rollback to savepoint /),
+            "select 'failure recorded'",
+            "commit",
+          ]);
+          if (dsql) {
+            expect(toErrorPayload(caught), label).toEqual({ code: "validation", message: expect.stringMatching(expected) });
+            expect((caught as Error).message, label).not.toMatch(/54000|select|savepoint|secret|exceeded/i);
+            expect((caught as Error).cause, label).toBeUndefined();
+          } else {
+            expect((caught as Error).cause, label).toBe(raw);
+          }
+        }
+      }
+    });
+
+    it("is left as it was on PostgreSQL", async () => {
+      for (const [name, failing, run] of sources) {
+        const raw = sqlState("54000", "transaction row limit exceeded");
+        const { db, count } = fake({ dsql: false, answer: (t) => (t === failing ? raw : undefined) });
+        const error = (await run(db, raw).catch((e: unknown) => e)) as Error;
+        expect(failing === null ? error : error.cause, name).toBe(raw);
+        expect(count("begin"), name).toBe(1);
+      }
+    });
   });
 
   it("reruns nothing else: other errors, or any error on PostgreSQL", async () => {
-    const cases: Array<[boolean, string]> = [[true, "23505"], [true, "40P01"], [true, "57P01"], [true, "54000"], [false, "40001"]];
+    const cases: Array<[boolean, string]> = [[true, "23505"], [true, "40P01"], [true, "57P01"], [false, "40001"]];
     for (const [dsql, code] of cases) {
       const { db, count } = fake({ dsql, answer: (t) => (t === "commit" ? sqlState(code) : undefined) });
       await expect(inPgTransaction(db, WS, async () => {})).rejects.toMatchObject({ cause: { code } });
