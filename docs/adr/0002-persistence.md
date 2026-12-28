@@ -81,6 +81,14 @@ the database error into a validation error that asks for less data at once:
   `tag.remove` takes one record per request.
 - Select fewer records for a bulk action.
 
+Permanently deleting a user cannot be split this way. It clears the link to that user
+on every record they own, are assigned or acted on, and the link to each MCP client
+they created. Each of those records counts as a changed row, including every activity
+and audit event. A user with a long history can therefore be impossible to delete on
+DSQL. The attempt changes nothing, and the error says to disable the account instead.
+`user.update` with `disabled: true` ends the user's sessions and revokes their MCP
+clients, but keeps the account, its name and email, and all history.
+
 DSQL does not wait for locks. When two transactions change the same data, one fails
 and the adapter runs it again from the start. It makes at most eight attempts in
 total, with a random wait of up to one second between them. If all eight fail, nothing

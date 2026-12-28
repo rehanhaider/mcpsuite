@@ -36,7 +36,8 @@
  * SQLSTATE 54000. Running it again cannot help, so that is never retried. The
  * outermost transaction reports both as an OpError the caller can act on. A
  * savepoint reports the limit too, because its caller may catch the error and
- * record it, as approving a pending action does.
+ * record it, as approving a pending action does. Deleting a user cannot be split
+ * into smaller requests, so its transaction gets advice of its own.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { sql } from "drizzle-orm";
@@ -48,6 +49,8 @@ interface Attempt {
   workspaceId: string | null;
   /** The first serialization failure seen, even if the caller caught it. */
   conflict: unknown;
+  /** Aurora DSQL only: a user's permanent deletion is part of the transaction. */
+  userDeletion?: boolean;
 }
 
 interface Ambient {
@@ -108,10 +111,16 @@ const conflictError = (): OpError =>
  * transaction limits from the rest (column size, transaction age, ...);
  * Drizzle's wrapper quotes the statement and its values, so it is not read.
  */
-function limitError(error: unknown): OpError | undefined {
+function limitError(error: unknown, attempt: Attempt): OpError | undefined {
   const limit = findSqlState(error, "54000");
   if (!limit) return undefined;
   if (/\btransaction (row|size) limit\b/i.test(String(limit.message))) {
+    if (attempt.userDeletion) {
+      return OpError.validation(
+        "This user cannot be permanently deleted because too many linked records would change at once. " +
+          "Disable the account instead to revoke access and keep its history.",
+      );
+    }
     return OpError.validation(
       "This request changes too much data at once, so it was not saved. Split it into smaller batches, such as smaller CSV files. " +
         "If you are deleting something many records use, remove it from some of those records first.",
@@ -189,7 +198,7 @@ async function openTransaction<T>(db: PgDb, workspaceId: string | null, fn: (x: 
       if (!dsql) throw error;
       // A later statement may have failed only because of the conflict.
       const conflict = attempt.conflict ?? (isSerializationFailure(error) ? error : undefined);
-      if (conflict === undefined) throw limitError(error) ?? error;
+      if (conflict === undefined) throw limitError(error, attempt) ?? error;
       if (tries >= DSQL_MAX_ATTEMPTS) throw conflictError();
       await new Promise((resolve) => setTimeout(resolve, Math.random() * Math.min(1_000, 25 * 2 ** tries)));
     }
@@ -225,6 +234,7 @@ export function inPgNestedTransaction<T>(db: PgDb, workspaceId: string | null, f
   const { attempt } = ambient;
   return noting(attempt, async () => {
     if (workspaceId !== null) await bindWorkspace(db, ambient, workspaceId);
+    const { userDeletion } = attempt;
     let scoped!: Ambient;
     const result = await (
       ambient.x as unknown as { transaction<R>(f: (sp: unknown) => Promise<R>): Promise<R> }
@@ -232,8 +242,11 @@ export function inPgNestedTransaction<T>(db: PgDb, workspaceId: string | null, f
       scoped = { x: sp as PgDb, attempt, bound: ambient.bound };
       return store.run(scoped, () => noting(attempt, () => fn(scoped.x)));
     }).catch((error: unknown) => {
-      // Already rolled back to the savepoint.
-      throw (isDsql(db) ? limitError(error) : undefined) ?? error;
+      // Already rolled back to the savepoint, and with it any user deletion
+      // started inside; the message still has to name that deletion.
+      const limit = isDsql(db) ? limitError(error, attempt) : undefined;
+      attempt.userDeletion = userDeletion;
+      throw limit ?? error;
     });
     // Released: a binding made inside now holds for the outer scope too. A
     // rollback undid it, so the outer scope would enter the workspace again.
@@ -250,4 +263,14 @@ export async function bindAmbientWorkspace(db: PgDb, workspaceId: string): Promi
   const ambient = storeFor(db).getStore();
   if (!ambient) throw new Error("bindAmbientWorkspace needs an open transaction");
   await noting(ambient.attempt, () => bindWorkspace(db, ambient, workspaceId));
+}
+
+/**
+ * Note that the call chain's open transaction permanently deletes a user, so
+ * that exceeding a DSQL transaction limit, up to and including COMMIT, says
+ * what to do instead. Does nothing on PostgreSQL.
+ */
+export function markUserDeletion(db: PgDb): void {
+  const ambient = storeFor(db).getStore();
+  if (ambient && isDsql(db)) ambient.attempt.userDeletion = true;
 }

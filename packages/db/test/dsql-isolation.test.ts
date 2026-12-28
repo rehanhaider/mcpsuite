@@ -318,6 +318,118 @@ describe("transaction rules", () => {
         expect(count("begin"), name).toBe(1);
       }
     });
+
+    describe("while permanently deleting a user", () => {
+      const disableInstead = {
+        code: "validation",
+        message:
+          "This user cannot be permanently deleted because too many linked records would change at once. " +
+          "Disable the account instead to revoke access and keep its history.",
+      };
+      const generic = (expected: RegExp, details = {}) => ({ code: "validation", message: expect.stringMatching(expected), ...details });
+      const actor = { actorType: "human", actorUserId: null, actorClientId: null, surface: "web" } as const;
+      const now = new Date().toISOString();
+
+      /** The real ports over one user. A transaction fails with `raw` at the first statement containing `failing`. */
+      function workspace(options: { failing: string; raw: Error; dsql?: boolean; role?: string }) {
+        // Drizzle asks the driver for rows as arrays, in column order.
+        const rows = (values: unknown[]) => [values] as never;
+        const { db, sent, count } = fake({
+          dsql: options.dsql ?? true,
+          answer: (t) => {
+            if (t.includes(options.failing)) return options.raw;
+            if (/^select .* from "crm"\."users"/.test(t)) return rows([OTHER, "secret@dsql.test", null]);
+            if (/^select .* from "crm"\."memberships"/.test(t)) return rows([OTHER, WS, OTHER, options.role ?? "member", now]);
+            if (/^select .* from "crm"\."audit_events"/.test(t)) {
+              return rows([OTHER, WS, "user.delete", null, null, "Deleted", null, "human", null, null, "web", now]);
+            }
+            return undefined;
+          },
+        });
+        const ports = createPgPorts(db, WS);
+        /** What the user.delete operation does: the deletion and its audit event together. */
+        const deleteUser = () =>
+          ports.tx(async () => {
+            await ports.users.deletePermanently(OTHER);
+            await ports.audit.record({ operation: "user.delete", summary: "Deleted" }, actor);
+          });
+        return { db, sent, count, ports, deleteUser };
+      }
+      const failure = (work: Promise<unknown>) => work.then(() => undefined, (e: unknown) => e);
+      const steps = ['delete from "crm"."mcp_clients"', 'delete from "crm"."users"', 'insert into "crm"."audit_events"', "commit"];
+      const tooManyRows = () => sqlState("54000", "transaction row limit exceeded");
+
+      it("says to disable the account, whichever statement or COMMIT reaches the limit", async () => {
+        for (const failing of steps) {
+          for (const message of ["transaction row limit exceeded", "transaction size limit 10mb exceeded"]) {
+            const { deleteUser, count } = workspace({ failing, raw: sqlState("54000", message) });
+            const error = await failure(deleteUser());
+            const label = `${message} at ${failing}`;
+            expect(error, label).toBeInstanceOf(OpError);
+            expect(toErrorPayload(error), label).toEqual(disableInstead);
+            expect((error as Error).cause, label).toBeUndefined();
+            // One transaction, not retried, and nothing committed unless COMMIT itself failed.
+            expect([count("begin"), count("commit")], label).toEqual([1, failing === "commit" ? 1 : 0]);
+          }
+        }
+      });
+
+      it("keeps the advice through an approval's savepoint, and drops it once that is rolled back", async () => {
+        // The approved deletion succeeds; the limit is reached at COMMIT.
+        const committed = workspace({ failing: "commit", raw: tooManyRows() });
+        expect(toErrorPayload(await failure(committed.ports.tx(committed.deleteUser)))).toEqual(disableInstead);
+
+        // The approved deletion reaches the limit; the caller records that and commits.
+        const recorded = workspace({ failing: steps[1]!, raw: tooManyRows() });
+        let caught: unknown;
+        await recorded.ports.tx(async () => {
+          caught = await failure(recorded.deleteUser());
+          await recorded.ports.audit.record({ operation: "pendingAction.approve", summary: "Failed" }, actor);
+        });
+        expect(toErrorPayload(caught)).toEqual(disableInstead);
+        expect([recorded.count("rollback to savepoint"), recorded.sent.at(-1)]).toEqual([1, "commit"]);
+
+        // Once a deletion is undone, for any reason, a later limit is not about it.
+        const undone = workspace({ failing: "commit", raw: tooManyRows() });
+        const later = await failure(undone.ports.tx(async () => {
+          await failure(undone.ports.tx(async () => {
+            await undone.deleteUser();
+            throw new Error("undone");
+          }));
+        }));
+        expect(toErrorPayload(later)).toEqual(generic(tooMuch));
+
+        // Undoing other work leaves the outer deletion in place.
+        const outer = workspace({ failing: "commit", raw: tooManyRows() });
+        const stillDeleting = await failure(outer.ports.tx(async () => {
+          await outer.deleteUser();
+          await failure(outer.ports.tx(async () => { throw new Error("undone"); }));
+        }));
+        expect(toErrorPayload(stillDeleting)).toEqual(disableInstead);
+      });
+
+      it("leaves other limits, refused deletions and PostgreSQL as they were", async () => {
+        for (const [message, expected, details] of limits.filter(([, expected]) => expected === otherLimit)) {
+          const { deleteUser } = workspace({ failing: "commit", raw: sqlState("54000", message) });
+          expect(toErrorPayload(await failure(deleteUser())), message).toEqual(generic(expected, details));
+        }
+
+        // An owner is refused before anything is written, so the deletion never began.
+        const owner = workspace({ failing: "commit", raw: tooManyRows(), role: "owner" });
+        const refused = await failure(owner.ports.tx(async () => {
+          await expect(owner.ports.users.deletePermanently(OTHER)).rejects.toThrow(/transfer ownership/);
+        }));
+        expect(toErrorPayload(refused)).toEqual(generic(tooMuch));
+        expect(owner.count("delete from")).toBe(0);
+
+        for (const failing of steps) {
+          const raw = tooManyRows();
+          const { deleteUser, count } = workspace({ failing, raw, dsql: false });
+          expect(((await failure(deleteUser())) as Error).cause, failing).toBe(raw);
+          expect(count("begin"), failing).toBe(1);
+        }
+      });
+    });
   });
 
   it("refuses approval JSON over the DSQL message budget before sending it, and never on PostgreSQL", async () => {

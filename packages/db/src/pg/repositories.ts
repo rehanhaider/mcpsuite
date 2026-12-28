@@ -104,7 +104,7 @@ import {
   type WorkspaceSettings,
 } from "@mcpsuite/core";
 import * as t from "./schema.ts";
-import { inPgNestedTransaction, inPgTransaction, isDsql } from "./tx.ts";
+import { inPgNestedTransaction, inPgTransaction, isDsql, markUserDeletion } from "./tx.ts";
 import { createPgIdentity, purgeIssuerIdentity } from "./identity.ts";
 
 // ---------------------------------------------------------------------------
@@ -931,6 +931,7 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
         if ((await roleOf(x, id)) === "owner") {
           throw OpError.validation("The owner cannot be deleted — transfer ownership first");
         }
+        markUserDeletion(db);
         // 1. OpenAuth issuer state — refresh tokens keyed by the subject,
         //    password hash and email→subject binding keyed by the email.
         await purgeIssuerIdentity(x, { email: row.email, subject: row.authSubject });

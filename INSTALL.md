@@ -121,7 +121,13 @@ DSQL also limits one write to
 [3,000 table rows and 10 MiB](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/CHAP_quotas.html).
 One CSV line can use several rows, and deleting a tag uses one for every record that
 has it. A write over the limit saves nothing: import smaller CSV files, or remove the
-tag from some records first. See
+tag from some records first.
+
+Permanently deleting a user also changes every record linked to them or to an MCP
+client they created, including audit events. If the user's history puts the deletion
+over the limit, the entire deletion rolls back. Disable the account instead
+(`user.update` with `disabled: true`). That ends its sessions and revokes its MCP
+clients, but keeps its data. See
 [limits on ordinary changes](docs/adr/0002-persistence.md#limits-on-ordinary-changes-on-aurora-dsql).
 
 You need a source checkout with its dependencies installed, a DSQL cluster, and
