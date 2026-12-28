@@ -2,6 +2,9 @@
  * PostgreSQL port implementations for the hosted multi-tenant deployment.
  * Async counterpart of ../repositories.ts (SQLite), same behavior per method.
  *
+ * Aurora DSQL runs the same statements. It has no row-level security, so the
+ * explicit predicates below are its only workspace barrier (./tx.ts).
+ *
  * Isolation contract (docs/architecture/postgres-tenant-isolation.md):
  *
  * - Every public port method runs inside a database transaction whose FIRST
@@ -101,7 +104,7 @@ import {
   type WorkspaceSettings,
 } from "@mcpsuite/core";
 import * as t from "./schema.ts";
-import { inPgNestedTransaction, inPgTransaction } from "./tx.ts";
+import { inPgNestedTransaction, inPgTransaction, isDsql, markUserDeletion } from "./tx.ts";
 import { createPgIdentity, purgeIssuerIdentity } from "./identity.ts";
 
 // ---------------------------------------------------------------------------
@@ -254,9 +257,8 @@ export async function provisionPgWorkspace(
 ): Promise<string> {
   const id = input.id ?? newId();
   const now = new Date();
-  await db.transaction(async (tx) => {
-    await tx.execute(sql`select set_config('app.workspace_id', ${id}, true)`);
-    await tx.insert(t.workspaces).values({
+  await inPgTransaction(db, id, async (x) => {
+    await x.insert(t.workspaces).values({
       id,
       name: input.name,
       defaultCurrency: input.defaultCurrency ?? "USD",
@@ -303,8 +305,9 @@ const TS_PATCH_FIELDS = [
   "expiresAt",
 ] as const;
 
+/** A patch never moves a row: its id and workspace are not the caller's to set. */
 const patchToDb = (patch: Record<string, unknown>): Record<string, unknown> => {
-  const out: Record<string, unknown> = { ...patch };
+  const { id: _id, workspaceId: _workspaceId, ...out } = patch;
   for (const k of TS_PATCH_FIELDS) {
     if (k in out) out[k] = toDateN(out[k] as string | null | undefined);
   }
@@ -928,6 +931,7 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
         if ((await roleOf(x, id)) === "owner") {
           throw OpError.validation("The owner cannot be deleted — transfer ownership first");
         }
+        markUserDeletion(db);
         // 1. OpenAuth issuer state — refresh tokens keyed by the subject,
         //    password hash and email→subject binding keyed by the email.
         await purgeIssuerIdentity(x, { email: row.email, subject: row.authSubject });
@@ -1233,7 +1237,7 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
       });
     },
     async findExact(fields, companyId) {
-      const links = sql`SELECT 1 FROM ${t.companyPeople} WHERE ${t.companyPeople.personId} = ${t.people.id}`;
+      const links = sql`SELECT 1 FROM ${t.companyPeople} WHERE ${t.companyPeople.workspaceId} = ${ws} AND ${t.companyPeople.personId} = ${t.people.id}`;
       return run(async (x) => {
         const [row] = await x
           .select()
@@ -1531,7 +1535,7 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
       return run(async (x) => {
         await x
           .update(t.stages)
-          .set(patch as Record<string, unknown>)
+          .set(patchToDb(patch as Record<string, unknown>))
           .where(and(eq(t.stages.workspaceId, ws), eq(t.stages.id, uid(stageId))));
         const s = await pipelinesPort.getStage(stageId);
         if (!s) throw OpError.notFound("stage", stageId);
@@ -2370,7 +2374,7 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
       return run(async (x) => {
         await x
           .update(t.tags)
-          .set(patch as Record<string, unknown>)
+          .set(patchToDb(patch as Record<string, unknown>))
           .where(and(eq(t.tags.workspaceId, ws), eq(t.tags.id, uid(id))));
         const row = await tagsPort.get(id);
         if (!row) throw OpError.notFound("tag", id);
@@ -2506,7 +2510,7 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
       return run(async (x) => {
         await x
           .update(t.lists)
-          .set({ ...(patch as Record<string, unknown>), updatedAt: new Date() })
+          .set({ ...patchToDb(patch as Record<string, unknown>), updatedAt: new Date() })
           .where(and(eq(t.lists.workspaceId, ws), eq(t.lists.id, uid(id))));
         const row = await listsPort.get(id);
         if (!row) throw OpError.notFound("list", id);
@@ -2779,6 +2783,23 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
 
   // --- pending actions ----------------------------------------------------------
 
+  /**
+   * Aurora DSQL drops the connection (08P01) on a message over 10 MiB, so the
+   * failure could not be recorded. Refuse the JSON first, keeping 16 KiB for
+   * the 2,000-character review note, the other values and protocol framing.
+   * The database still enforces its smaller column and row limits itself.
+   */
+  const assertFitsMessage = (...json: unknown[]): void => {
+    if (!isDsql(db)) return;
+    const bytes = json.reduce<number>((n, v) => n + (v == null ? 0 : Buffer.byteLength(JSON.stringify(v))), 0);
+    if (bytes > 10 * 1024 * 1024 - 16 * 1024) {
+      throw OpError.validation(
+        "This request is too large for approval, so it was not saved. Split it into smaller batches, then try again.",
+        { reason: "storage_size_limit" },
+      );
+    }
+  };
+
   const pendingPort: AsyncPort<Ports["pendingActions"]> = {
     async list(status) {
       return run(async (x) => {
@@ -2826,6 +2847,7 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
       });
     },
     async create(input) {
+      assertFitsMessage(input.input, input.preview);
       return run(async (x) => {
         const id = newId();
         await x.insert(t.pendingActions).values({
@@ -2846,6 +2868,7 @@ export function createPgPorts(db: PgDb, workspaceId: string): PgPorts {
       });
     },
     async setStatus(id, patch) {
+      assertFitsMessage(patch.result);
       return run(async (x) => {
         await x
           .update(t.pendingActions)

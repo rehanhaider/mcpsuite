@@ -9,6 +9,7 @@ import { z } from "zod";
 import { internalErrorPayload, OpError, toErrorPayload } from "./errors.ts";
 import { nowIso } from "./ids.ts";
 import { actorStamp, type RequestContext } from "./context.ts";
+import type { PendingAction } from "./domain.ts";
 import type { AuditInput, Ports } from "./ports.ts";
 import { roleAtLeast, trustAllows, type Role } from "./policy.ts";
 import { defineOperation, type OpCtx, type OperationDef, type OpResult } from "./operations/define.ts";
@@ -53,6 +54,18 @@ class AuditedRefusal extends OpError {
 class CommittedFailure {
   constructor(readonly error: ReturnType<typeof toErrorPayload>) {}
 }
+
+/** The persistence adapter refused a value because it is too large to store. */
+const isStorageSizeLimit = (e: unknown): boolean =>
+  e instanceof OpError && e.code === "validation" && e.details?.reason === "storage_size_limit";
+
+/** An approved operation ran, but its result does not fit in the approval record. */
+const resultTooLarge = (operation: string): OpError =>
+  OpError.validation(
+    operation === "export.csv"
+      ? "The export is too large to save for approval, so it was not completed. Ask an authorized person to export it directly."
+      : "The result is too large to save for approval, so no changes were made. Make the request smaller, then ask for approval again.",
+  );
 
 export function buildCatalog(deps: CatalogDeps): Catalog {
   const ops: OperationDef[] = [
@@ -107,13 +120,29 @@ export function buildCatalog(deps: CatalogDeps): Catalog {
       const target = catalog.get(pa.operation);
       if (!target) throw OpError.validation(`Operation ${pa.operation} no longer exists`);
 
-      // Execute as the approving human, bypassing the approval gate.
+      // Execute as the approving human, bypassing the approval gate. The
+      // result is saved in the same nested transaction, so a result that
+      // cannot be stored also undoes the operation that produced it.
       let result: unknown;
+      let updated: PendingAction;
+      let savingResult = false;
       try {
         const parsed = target.input.parse(pa.input);
-        result = await op.ports.tx(() => target.handler(op, parsed));
+        updated = await op.ports.tx(async () => {
+          result = await target.handler(op, parsed);
+          savingResult = true;
+          return op.ports.pendingActions.setStatus(id, {
+            status: "approved",
+            reviewedByUserId: op.ctx.userId,
+            reviewNote: note ?? null,
+            result: { data: result } as Record<string, unknown>,
+          });
+        });
       } catch (e) {
-        const error = toErrorPayload(e);
+        // Storage names a result it can never hold. Any other failure to save
+        // it may pass, so it propagates and the action stays pending.
+        if (savingResult && !isStorageSizeLimit(e)) throw e;
+        const error = toErrorPayload(savingResult ? resultTooLarge(pa.operation) : e);
         await op.ports.pendingActions.setStatus(id, {
           status: "failed",
           reviewedByUserId: op.ctx.userId,
@@ -131,12 +160,6 @@ export function buildCatalog(deps: CatalogDeps): Catalog {
         // The target's nested transaction has already rolled back its writes.
         return new CommittedFailure(error);
       }
-      const updated = await op.ports.pendingActions.setStatus(id, {
-        status: "approved",
-        reviewedByUserId: op.ctx.userId,
-        reviewNote: note ?? null,
-        result: { data: result } as Record<string, unknown>,
-      });
       await audit(op, {
         operation: "pendingAction.approve",
         entityType: "pending_action",

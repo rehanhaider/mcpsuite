@@ -14,25 +14,29 @@
  *   PUT    /api/v1/workspaces/:id/owner       — bounded owner transfer to an existing
  *                                               active user of the same workspace
  *   POST   /api/v1/workspaces/:id/owner/recovery — initiate owner credential recovery
- *   DELETE /api/v1/workspaces/:id             — idempotent permanent delete
+ *   DELETE /api/v1/workspaces/:id             — idempotent permanent delete; on Aurora
+ *                                               DSQL it answers 202 until the same request,
+ *                                               repeated with the same key, answers 204
  *
  * Every mutation requires an Idempotency-Key header; the same key with the
  * same canonical request replays the original response, a different request
  * with the same key is a stable conflict, and mutations + their idempotency
- * receipt + the service audit row commit in one database transaction.
+ * receipt + the service audit row commit in one database transaction. Deletion
+ * on Aurora DSQL spans several: its first and last each commit that way.
  * Setup/reset codes are one-time material: they may appear in the LIVE
  * response only when no delivery URL is configured (display mode), are
  * stripped from the stored receipt, and are never logged; only their
  * redemption hash rests in the CRM code store.
  *
  * All data access goes through a HostingStore (@mcpsuite/db), so the service
- * runs on SQLite or PostgreSQL; on PostgreSQL it connects as crm_operator.
+ * runs on SQLite, PostgreSQL or Aurora DSQL; on the last two it connects as
+ * crm_operator.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { newId, nowIso } from "@mcpsuite/core";
-import { createSqliteHostingStore, deliverAuthCode, sha256Hex, type Db, type HostingStore, type Receipt } from "@mcpsuite/db";
+import { createSqliteHostingStore, deliverAuthCode, sha256Hex, type Db, type HostingStore, type Receipt, type ServiceAuditInput } from "@mcpsuite/db";
 import { HcError } from "./errors.ts";
 import { errorNote, retryPendingAuthDeliveries } from "./auth-delivery.ts";
 import {
@@ -41,6 +45,7 @@ import {
   initiateOwnerRecovery,
   provisionWorkspace,
   setWorkspaceAccess,
+  stepWorkspaceDeletion,
   transferWorkspaceOwner,
   type ProvisionInput,
   type SetAccessInput,
@@ -153,8 +158,8 @@ export function createHostingControlServer(opts: HostingControlOptions): Hosting
     }
   }
 
-  async function writeAuditRow(rc: RequestState, resultCode: string, httpStatus: number, retryable: boolean): Promise<void> {
-    await store.writeAudit({
+  function auditRow(rc: RequestState, resultCode: string, httpStatus: number, retryable: boolean): ServiceAuditInput {
+    return {
       id: newId(),
       requestId: rc.requestId,
       idempotencyKey: rc.idempotencyKey,
@@ -171,7 +176,11 @@ export function createHostingControlServer(opts: HostingControlOptions): Hosting
       productVersion,
       startedAt: rc.startedAt,
       completedAt: nowIso(),
-    });
+    };
+  }
+
+  async function writeAuditRow(rc: RequestState, resultCode: string, httpStatus: number, retryable: boolean): Promise<void> {
+    await store.writeAudit(auditRow(rc, resultCode, httpStatus, retryable));
   }
 
   async function finishAudit(rc: RequestState, resultCode: string, httpStatus: number, retryable: boolean): Promise<void> {
@@ -208,13 +217,8 @@ export function createHostingControlServer(opts: HostingControlOptions): Hosting
     }
   }
 
-  async function runMutation(
-    req: IncomingMessage,
-    res: ServerResponse,
-    rc: RequestState,
-    action: string,
-    build: (body: Record<string, unknown>) => Promise<MutationOutcome>,
-  ): Promise<void> {
+  /** The key and canonical hash that identify a mutation, and its body. */
+  async function readMutation(req: IncomingMessage, rc: RequestState, action: string, path: string) {
     rc.action = action;
     const idemKey = headerValue(req, "idempotency-key");
     if (!idemKey || idemKey.length > 200) {
@@ -222,7 +226,17 @@ export function createHostingControlServer(opts: HostingControlOptions): Hosting
     }
     rc.idempotencyKey = idemKey;
     const body = await readJsonObject(req);
-    const requestHash = sha256Hex(`${action}\n${rc.path}\n${canonicalJson(body)}`);
+    return { idemKey, body, requestHash: sha256Hex(`${action}\n${path}\n${canonicalJson(body)}`) };
+  }
+
+  async function runMutation(
+    req: IncomingMessage,
+    res: ServerResponse,
+    rc: RequestState,
+    action: string,
+    build: (body: Record<string, unknown>) => Promise<MutationOutcome>,
+  ): Promise<void> {
+    const { idemKey, body, requestHash } = await readMutation(req, rc, action, rc.path);
 
     const begin = await store.beginReceipt(idemKey, action, requestHash, rc.requestId);
     if (!begin.started) {
@@ -288,6 +302,51 @@ export function createHostingControlServer(opts: HostingControlOptions): Hosting
         /* keep the original error */
       }
       throw err;
+    }
+  }
+
+  /**
+   * DELETE where one transaction cannot hold a workspace (Aurora DSQL). The
+   * receipt stays pending between requests, so the same request resumes it and
+   * any other request with that key is refused.
+   */
+  async function runStagedDeletion(
+    req: IncomingMessage,
+    res: ServerResponse,
+    rc: RequestState,
+    workspaceId: string,
+    staged: NonNullable<HostingStore["stagedDeletion"]>,
+  ): Promise<void> {
+    const requestPath = rc.path;
+    rc.targetHash = sha256Hex(workspaceId.toLowerCase());
+    rc.path = "/api/v1/workspaces/:id"; // the audit of a deletion keeps only the hash
+    const { idemKey, body, requestHash } = await readMutation(req, rc, "workspace.delete", requestPath);
+    const reason = optionalString(body, "reason", 500) ?? null;
+    const step = await stepWorkspaceDeletion(
+      staged,
+      {
+        workspaceId: workspaceId.toLowerCase(), // as stored, so its audit rows match
+        idempotencyKey: idemKey,
+        action: rc.action,
+        requestHash,
+        targetHash: rc.targetHash,
+        requestId: rc.requestId,
+      },
+      // Only the final audit keeps the reason; draining would clear it from any other.
+      (resultCode, status) => auditRow({ ...rc, reason: status === 204 ? reason : null }, resultCode, status, false),
+    );
+    if (step.state === "replayed") {
+      await finishAudit(rc, "replayed", step.receipt.httpStatus ?? 204, false);
+      sendStored(res, step.receipt);
+    } else if (step.state === "deleted") {
+      rc.audited = true;
+      res.statusCode = 204;
+      res.end();
+    } else {
+      if (step.audited) rc.audited = true;
+      await finishAudit(rc, "deletion_in_progress", 202, false);
+      res.setHeader("Retry-After", "1");
+      sendJson(res, 202, { data: { workspaceId, deletion: "in_progress" }, requestId: rc.requestId });
     }
   }
 
@@ -464,6 +523,10 @@ export function createHostingControlServer(opts: HostingControlOptions): Hosting
       } else if (method === "DELETE" && workspaceMatch) {
         const workspaceId = decodeURIComponent(workspaceMatch[1]!);
         rc.targetHash = sha256Hex(workspaceId);
+        if (store.stagedDeletion) {
+          await runStagedDeletion(req, res, rc, workspaceId, store.stagedDeletion);
+          return;
+        }
         await runMutation(req, res, rc, "workspace.delete", async (body) => {
           const reason = optionalString(body, "reason", 500);
           const { existed } = await deleteWorkspacePermanently(store, workspaceId);

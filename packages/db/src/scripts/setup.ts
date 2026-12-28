@@ -2,7 +2,9 @@
  * Create the database schema when absent, then print state. Adapter-aware: a
  * postgresql:// DATABASE_URL initializes the hosted `crm` schema (no
  * bootstrap — hosted workspaces are provisioned only through
- * hosting-control); otherwise the SQLite path also runs first-run seeding.
+ * hosting-control); a dsql://admin@… one does the same on Aurora DSQL, the
+ * only use of its admin role; otherwise the SQLite path also runs first-run
+ * seeding.
  * Idempotent: an already-initialized database is left untouched (in-place
  * upgrade steps ship with the first post-release schema change).
  * Usage: pnpm db:setup
@@ -16,6 +18,19 @@ if (url?.startsWith("postgresql://") || url?.startsWith("postgres://")) {
   try {
     const { created } = await initPgSchema(handle.pool);
     console.log(`[mcpsuite] database: postgres (crm schema)`);
+    console.log(`[mcpsuite] schema: ${created ? "created (version 1)" : "already present"}`);
+  } finally {
+    await handle.close();
+  }
+} else if (url?.startsWith("dsql:")) {
+  const { connectDsql, parseDsqlUrl } = await import("../pg/dsql.ts");
+  const databaseUrl = process.env.DATABASE_URL!.trim();
+  parseDsqlUrl(databaseUrl, "admin");
+  const { initDsqlSchema } = await import("../pg/dsql-init.ts");
+  const handle = await connectDsql(databaseUrl);
+  try {
+    const { created } = await initDsqlSchema(handle.pool);
+    console.log(`[mcpsuite] database: dsql (crm schema)`);
     console.log(`[mcpsuite] schema: ${created ? "created (version 1)" : "already present"}`);
   } finally {
     await handle.close();

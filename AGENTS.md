@@ -92,11 +92,11 @@ destructive-risk operation.
 - Use semantic theme variables and the existing Base UI primitives. Do not add
   DaisyUI or gradients. Stage and tag colors use the semantic mappings in
   `apps/web/src/lib/colors.ts`.
-- Schema changes edit the single hand-written schema (`schema-sql.ts`, and
-  `pg/schema.sql` for the hosted adapter) and mirror it in `schema.ts` —
-  pre-release there are no migrations. In-place upgrade machinery ships with
-  the first post-release schema change, keyed off the version stamp
-  (`PRAGMA user_version` / `crm.schema_version`). Never modify a live
+- Schema changes edit the hand-written schema files: `schema-sql.ts` (SQLite),
+  `pg/schema.sql` (PostgreSQL) and `pg/schema.dsql.sql` (Aurora DSQL). Mirror
+  them in `schema.ts` — pre-release there are no migrations. In-place upgrade
+  machinery ships with the first post-release schema change, keyed off the
+  version stamp (`PRAGMA user_version` / `crm.schema_version`). Never modify a live
   database by hand.
 - Model status-like values as workspace data when users need to customize
   them. Money is integer minor units plus ISO currency; dates are ISO strings.

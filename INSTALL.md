@@ -104,3 +104,69 @@ Compose mounts `./data` from the deployment directory at `/data` in the
 container. The database is `./data/mcpsuite.db`, with SQLite WAL sidecar files
 in the same directory. Keep this directory across container updates. See
 [Backups](PRODUCTION.md#backups) for database backup guidance.
+
+This Compose file always uses SQLite, which needs no database server or AWS
+account.
+
+## Aurora DSQL (experimental)
+
+Hosted, multi-workspace deployments can run the CRM and hosting control on Amazon
+Aurora DSQL. Testing so far is limited to a development cluster, so do not treat
+it as proven for production. DSQL has no row-level security to back up the
+application's own workspace filter. See
+[the database decision](docs/adr/0002-persistence.md) for what was tested and how
+isolation works.
+
+DSQL also limits one write to
+[3,000 table rows and 10 MiB](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/CHAP_quotas.html).
+One CSV line can use several rows, and deleting a tag uses one for every record that
+has it. A write over the limit saves nothing: import smaller CSV files, or remove the
+tag from some records first.
+
+Permanently deleting a user also changes every record linked to them or to an MCP
+client they created, including audit events. If the user's history puts the deletion
+over the limit, the entire deletion rolls back. Disable the account instead
+(`user.update` with `disabled: true`). That ends its sessions and revokes its MCP
+clients, but keeps its data. See
+[limits on ordinary changes](docs/adr/0002-persistence.md#limits-on-ordinary-changes-on-aurora-dsql).
+
+You need a source checkout with its dependencies installed, a DSQL cluster, and
+AWS credentials from the standard credential chain, such as `AWS_PROFILE`.
+
+1. Create the schema and the database roles. The AWS identity needs
+   `dsql:DbConnectAdmin` on the cluster. If this stops part-way, run it again.
+
+   ```sh
+   DATABASE_URL='dsql://admin@<cluster>.dsql.<region>.on.aws/postgres' pnpm db:setup
+   ```
+
+2. Use separate IAM roles for the CRM and hosting control. Give each one
+   `dsql:DbConnect` on the cluster, then map it to its own database role by
+   running this in the database as `admin`:
+
+   ```sql
+   AWS IAM GRANT crm_app TO 'arn:aws:iam::<account>:role/<crm-role>';
+   AWS IAM GRANT crm_operator TO 'arn:aws:iam::<account>:role/<hosting-control-role>';
+   ```
+
+3. Start the CRM as its own IAM role, with the `crm_app` URL:
+
+   ```sh
+   make build
+   DATABASE_URL='dsql://crm_app@<cluster>.dsql.<region>.on.aws/postgres' make start
+   ```
+
+4. Start hosting control as its own IAM role, on a private network:
+
+   ```sh
+   HC_SERVICE_KEY='<at least 32 random characters>' \
+   DATABASE_URL='dsql://crm_operator@<cluster>.dsql.<region>.on.aws/postgres' \
+     pnpm --filter @mcpsuite/hosting-control start
+   ```
+
+5. Create the first workspace and its owner through the
+   [hosting control API](packages/hosting-control/README.md). Unlike SQLite, setup
+   creates neither.
+
+Each URL must have exactly the form shown, with no password, port or query string.
+Setup, the CRM and hosting control each refuse any role but their own.

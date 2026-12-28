@@ -9,14 +9,15 @@
  * the HTTP layer, so product changes, CRM audit events, hosting-control's own
  * rows and idempotency completion commit or roll back together. Delivery of
  * setup/reset codes happens AFTER that commit (the committed outbox row is
- * the durable acknowledgement).
+ * the durable acknowledgement). The exception is `stepWorkspaceDeletion`,
+ * which owns its transactions.
  *
  * Owners provisioned by email are created PENDING (no password, no
  * credential material in the request); they activate through a single-use
  * setup code routed via the delivery seam.
  */
 import { OpError, newId } from "@mcpsuite/core";
-import type { AuthCodePurpose, HostedMember, HostingStore } from "@mcpsuite/db";
+import type { AuthCodePurpose, HostedMember, HostingStore, Receipt, ServiceAuditInput } from "@mcpsuite/db";
 import { deliveryMode, type DeliveryMode } from "./auth-delivery.ts";
 import { HcError } from "./errors.ts";
 
@@ -174,6 +175,18 @@ export function userAuthState(member: Pick<HostedMember, "status" | "disabledAt"
   return member.hasPassword ? "active" : "pending";
 }
 
+/** Hold the workspace for a change. One being deleted can never change again. */
+async function holdWorkspace(store: HostingStore, workspaceId: string): Promise<void> {
+  await refuseIfDeleting(store, workspaceId);
+  if (!(await store.lockWorkspace(workspaceId))) throw new HcError(404, "not_found", "Unknown workspace");
+}
+
+async function refuseIfDeleting(store: HostingStore, workspaceId: string): Promise<void> {
+  if (await store.stagedDeletion?.isDeleting(workspaceId)) {
+    throw new HcError(409, "workspace_deleting", "This workspace is being permanently deleted");
+  }
+}
+
 // --- Access -----------------------------------------------------------------
 
 export interface SetAccessInput {
@@ -184,7 +197,7 @@ export interface SetAccessInput {
 }
 
 export async function setWorkspaceAccess(store: HostingStore, workspaceId: string, input: SetAccessInput) {
-  if (!(await store.lockWorkspace(workspaceId))) throw new HcError(404, "not_found", "Unknown workspace");
+  await holdWorkspace(store, workspaceId);
 
   const current = await store.getAccess(workspaceId);
   const currentVersion = current?.version ?? 0;
@@ -231,6 +244,7 @@ export interface WorkspaceControlState {
  */
 export async function getWorkspaceControlState(store: HostingStore, workspaceId: string): Promise<WorkspaceControlState | null> {
   return store.withTransaction(async () => {
+    await refuseIfDeleting(store, workspaceId);
     if (!(await store.lockWorkspace(workspaceId))) return null;
     const owner = await store.ownerOf(workspaceId);
     const access = await store.getAccess(workspaceId);
@@ -277,7 +291,7 @@ export async function transferWorkspaceOwner(
   workspaceId: string,
   input: TransferOwnerInput,
 ): Promise<TransferOwnerResult> {
-  if (!(await store.lockWorkspace(workspaceId))) throw new HcError(404, "not_found", "Unknown workspace");
+  await holdWorkspace(store, workspaceId);
 
   const access = await store.getAccess(workspaceId);
   const currentVersion = access?.version ?? 0;
@@ -348,7 +362,7 @@ export async function initiateOwnerRecovery(
   workspaceId: string,
   reason: string,
 ): Promise<OwnerRecoveryInitiation> {
-  if (!(await store.lockWorkspace(workspaceId))) throw new HcError(404, "not_found", "Unknown workspace");
+  await holdWorkspace(store, workspaceId);
 
   const owner = await store.ownerOf(workspaceId);
   const state = owner ? userAuthState(owner) : null;
@@ -385,4 +399,39 @@ export async function deleteWorkspacePermanently(store: HostingStore, workspaceI
   await store.deleteOutbox(workspaceId);
   await store.redactAudit(workspaceId);
   return { existed: true };
+}
+
+type StagedDeletion = NonNullable<HostingStore["stagedDeletion"]>;
+
+export type DeletionStep =
+  /** More to remove: the caller sends the same request again. */
+  | { state: "in_progress"; audited: boolean }
+  | { state: "deleted" }
+  /** The key already completed this deletion. */
+  | { state: "replayed"; receipt: Receipt };
+
+/**
+ * One request's share of a deletion that is too large for one transaction
+ * (Aurora DSQL). The first request only marks the workspace, which locks every
+ * other caller out. Repeating it with the same key removes a bounded number of
+ * rows each time, and the last one removes the workspace itself.
+ */
+export async function stepWorkspaceDeletion(
+  staged: StagedDeletion,
+  request: Parameters<StagedDeletion["begin"]>[0],
+  audit: (resultCode: string, httpStatus: number) => ServiceAuditInput,
+): Promise<DeletionStep> {
+  const begun = await staged.begin(request, audit("deletion_started", 202));
+  if (begun.state === "frozen") return { state: "in_progress", audited: true };
+  if (begun.state === "existing") {
+    const { receipt } = begun;
+    if (receipt.action !== request.action || receipt.requestHash !== request.requestHash) {
+      throw new HcError(409, "idempotency_conflict", "This idempotency key was already used for a different request");
+    }
+    if (receipt.state === "completed") return { state: "replayed", receipt };
+  }
+  if (!(await staged.drain(request))) return { state: "in_progress", audited: false };
+  const done = await staged.complete(request, (existed) => audit(existed ? "deleted" : "already_absent", 204));
+  if (done.state === "existing") return { state: "replayed", receipt: done.receipt };
+  return done.state === "completed" ? { state: "deleted" } : { state: "in_progress", audited: false };
 }
