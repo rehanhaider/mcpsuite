@@ -19,6 +19,8 @@
  *                     URL fails fast with a clear error instead of surfacing
  *                     on the first request (node-postgres pools connect
  *                     lazily).
+ *   dsql://        -> the same hosted adapter over Aurora DSQL, as crm_app with
+ *                     IAM sign-in (./pg/dsql.ts). No bootstrap either.
  *   anything else  -> clear startup error.
  *
  * Entry points call `getRuntimeAsync()`; the sync `getRuntime()` stays for
@@ -38,6 +40,7 @@ import { csvServices } from "./services.ts";
 import type { IdentityStore } from "./identity.ts";
 import { createSqliteIdentity } from "./sqlite-identity.ts";
 import { runGated } from "./gated-run.ts";
+import type { PgRuntime } from "./pg/runtime.ts";
 
 /**
  * The narrow adapter-independent surface: what every caller may rely on no
@@ -45,7 +48,7 @@ import { runGated } from "./gated-run.ts";
  * bootstrap result) requires narrowing on `adapter`.
  */
 export interface RuntimeCore {
-  adapter: "sqlite" | "postgres";
+  adapter: "sqlite" | "postgres" | "dsql";
   /** Read a CRM table to check readiness without returning row data. */
   ping(): Promise<void>;
   catalog: Catalog;
@@ -67,12 +70,12 @@ export interface Runtime extends RuntimeCore {
 }
 
 /**
- * The hosted (PostgreSQL) runtime as callers see it: RuntimeCore plus pool
- * shutdown. Deliberately narrow — no driver handle and no pg types leak
- * here; identity resolution against Postgres is the hosting layer's concern.
+ * The hosted (PostgreSQL or Aurora DSQL) runtime as callers see it:
+ * RuntimeCore plus pool shutdown. Deliberately narrow — no driver handle and
+ * no pg types leak here; identity resolution against Postgres is the hosting layer's concern.
  */
 export interface HostedRuntime extends RuntimeCore {
-  adapter: "postgres";
+  adapter: "postgres" | "dsql";
   close(): Promise<void>;
 }
 
@@ -113,8 +116,8 @@ export function createRuntime(db: Db = getDb()): Runtime {
 
 /**
  * Process-wide SQLite runtime (scripts and the SQLite adapter path hold one).
- * Ignores a postgresql:// DATABASE_URL by design — the SQLite-only scripts
- * must stay on the SQLite file; adapter selection happens in
+ * Ignores a postgresql:// or dsql:// DATABASE_URL by design — the SQLite-only
+ * scripts must stay on the SQLite file; adapter selection happens in
  * `getRuntimeAsync`.
  */
 export function getRuntime(): Runtime {
@@ -153,6 +156,7 @@ export async function checkDatabaseHealth(getRuntime: () => Promise<AnyRuntime>)
 async function acquireProcessRuntime(): Promise<AnyRuntime> {
   const url = process.env.DATABASE_URL?.trim();
   if (url && isPostgresUrl(url)) return createHostedRuntime(url, pgStartupTimeoutMs(process.env));
+  if (url && isDsqlUrl(url)) return createHostedDsqlRuntime(url, pgStartupTimeoutMs(process.env));
   if (url && !isSqliteFileUrl(url)) throw unsupportedDatabaseUrl(url);
   // SQLite family (unset or file:) shares the sync singleton — resolveDbPath
   // already honors file:, so sync scripts and async entry points agree on
@@ -168,12 +172,13 @@ async function acquireProcessRuntime(): Promise<AnyRuntime> {
 export async function createRuntimeFromEnv(env: NodeJS.ProcessEnv = process.env): Promise<AnyRuntime> {
   const url = env.DATABASE_URL?.trim();
   if (url && isPostgresUrl(url)) return createHostedRuntime(url, pgStartupTimeoutMs(env));
+  if (url && isDsqlUrl(url)) return createHostedDsqlRuntime(url, pgStartupTimeoutMs(env));
   if (url && !isSqliteFileUrl(url)) throw unsupportedDatabaseUrl(url);
   return createRuntime(openDatabase(resolveDbPath(env)));
 }
 
 // ---------------------------------------------------------------------------
-// PostgreSQL adapter wiring
+// PostgreSQL and Aurora DSQL adapter wiring
 // ---------------------------------------------------------------------------
 
 const PG_STARTUP_PING_TIMEOUT_MS = 10_000;
@@ -189,29 +194,46 @@ async function createHostedRuntime(databaseUrl: string, pingTimeoutMs: number): 
   // Lazy import: the SQLite default never loads the pg adapter's modules.
   const { createPgRuntime } = await import("./pg/runtime.ts");
   const pg = await createPgRuntime({ databaseUrl });
+  return startHostedRuntime(pg, "postgres", databaseUrl, pingTimeoutMs);
+}
+
+async function createHostedDsqlRuntime(databaseUrl: string, pingTimeoutMs: number): Promise<HostedRuntime> {
+  const { createDsqlRuntime } = await import("./pg/runtime.ts");
+  const pg = await createDsqlRuntime(databaseUrl);
+  return startHostedRuntime(pg, "dsql", databaseUrl, pingTimeoutMs);
+}
+
+async function startHostedRuntime(
+  pg: PgRuntime,
+  adapter: HostedRuntime["adapter"],
+  databaseUrl: string,
+  pingTimeoutMs: number,
+): Promise<HostedRuntime> {
+  const server = adapter === "dsql" ? "Aurora DSQL" : "PostgreSQL";
   try {
     // Fail fast at startup: node-postgres pools connect lazily, so without
     // this ping an unreachable server would only surface on the first
     // request. Deliberately NO bootstrap — hosted provisioning owns creation.
-    await withTimeout(pg.handle.pool.query("select 1"), pingTimeoutMs, "PostgreSQL startup check");
+    await withTimeout(pg.handle.pool.query("select 1"), pingTimeoutMs, `${server} startup check`);
   } catch (cause) {
     // Bounded cleanup: pool.end() can itself block behind a connect attempt
     // that neither completes nor refuses (e.g. blackholed routes); never let
     // that delay the clear startup error.
     await Promise.race([pg.close().catch(() => {}), delay(1_000)]);
     throw new Error(
-      `Cannot reach PostgreSQL for DATABASE_URL (${redactDatabaseUrl(databaseUrl)}): ` +
+      `Cannot reach ${server} for DATABASE_URL (${redactDatabaseUrl(databaseUrl)}): ` +
         (cause instanceof Error ? cause.message : String(cause)),
       { cause },
     );
   }
   let inFlightPing: Promise<void> | null = null;
   return {
-    adapter: "postgres",
+    adapter,
     ping: () => {
       if (!inFlightPing) {
         // crm_app can SELECT this table. With no workspace context, forced
-        // RLS returns zero rows; successful execution is all readiness needs.
+        // RLS returns zero rows on PostgreSQL. DSQL has no RLS and may return
+        // a bare 1. Successful execution is all readiness needs.
         const query = pg.handle.pool.query("SELECT 1 FROM crm.workspaces LIMIT 1")
           .then(() => {})
           .finally(() => {
@@ -219,7 +241,7 @@ async function createHostedRuntime(databaseUrl: string, pingTimeoutMs: number): 
             // same ping until the query settles so probes cannot fill the pool.
             inFlightPing = null;
           });
-        inFlightPing = withTimeout(query, READINESS_PING_TIMEOUT_MS, "PostgreSQL readiness check");
+        inFlightPing = withTimeout(query, READINESS_PING_TIMEOUT_MS, `${server} readiness check`);
       }
       return inFlightPing;
     },
@@ -236,6 +258,11 @@ export function isPostgresUrl(url: string): boolean {
   return lower.startsWith("postgresql://") || lower.startsWith("postgres://");
 }
 
+/** Any dsql: value, however malformed: ./pg/dsql.ts then validates it strictly. */
+export function isDsqlUrl(url: string): boolean {
+  return url.toLowerCase().startsWith("dsql:");
+}
+
 export function isSqliteFileUrl(url: string): boolean {
   return url.toLowerCase().startsWith("file:");
 }
@@ -243,12 +270,18 @@ export function isSqliteFileUrl(url: string): boolean {
 export function unsupportedDatabaseUrl(url: string): Error {
   return new Error(
     `Unsupported DATABASE_URL "${redactDatabaseUrl(url)}": expected postgresql:// (or postgres://) for the ` +
-      "PostgreSQL adapter, file:<path> for SQLite, or unset for the default SQLite database.",
+      "PostgreSQL adapter, dsql:// for Aurora DSQL, file:<path> for SQLite, or unset for the default SQLite database.",
   );
 }
 
-/** Mask the password portion of a connection URL for error messages. */
+/**
+ * Mask the password portion of a connection URL for error messages. A valid
+ * dsql:// URL holds no secret, so any text that is not one is hidden whole.
+ */
 export function redactDatabaseUrl(url: string): string {
+  if (isDsqlUrl(url)) {
+    return /^dsql:\/\/(admin|crm_app|crm_operator)@[a-z0-9.-]+\/postgres$/.test(url) ? url : "dsql://***";
+  }
   return url.replace(/:\/\/([^/@:]+):[^@/]*@/, "://$1:***@");
 }
 

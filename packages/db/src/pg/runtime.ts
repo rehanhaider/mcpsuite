@@ -27,7 +27,18 @@ export interface PgRuntime {
 }
 
 export async function createPgRuntime(options: PgConnectOptions): Promise<PgRuntime> {
-  const handle = await connectPg(options);
+  return runtimeOver(await connectPg(options));
+}
+
+/** The same runtime over Aurora DSQL, which only accepts the CRM's own role. */
+export async function createDsqlRuntime(databaseUrl: string): Promise<PgRuntime> {
+  // Lazy import: plain PostgreSQL never loads the DSQL module.
+  const { connectDsql, parseDsqlUrl } = await import("./dsql.ts");
+  parseDsqlUrl(databaseUrl, "crm_app");
+  return runtimeOver(await connectDsql(databaseUrl));
+}
+
+function runtimeOver(handle: PgHandle): PgRuntime {
   const catalog = buildCatalog({ csv: csvServices });
   // PgPorts is structurally assignable to the async Ports contract.
   const portsFor = (workspaceId: string) => createPgPorts(handle.db, workspaceId) as unknown as Ports;

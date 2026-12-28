@@ -13,21 +13,78 @@ customer must never see another's data.
 ## Decision
 
 Business code uses a set of interfaces called ports. `packages/db` implements
-them for two databases and is the only package that runs SQL.
+them for SQLite and PostgreSQL and is the only package that runs SQL.
 
 - **SQLite** is the default. All data is in one file.
 - **PostgreSQL** is for hosted, multi-workspace installations. It is selected with
   a `postgresql://` value in `DATABASE_URL`.
+- **Aurora DSQL** is an experimental hosted option that reuses the PostgreSQL
+  adapter. It is selected with a `dsql://` value in `DATABASE_URL`.
 
-Each process picks one database when it starts. Both follow these rules:
+Each process picks one database when it starts. All follow these rules:
 
 - Every CRM record belongs to a workspace, and every query is limited to one.
-- An operation's changes are saved together or not at all.
+- An operation's changes are saved together or not at all. Permanent workspace
+  deletion on Aurora DSQL is the one exception, described below.
 - The full schema is written by hand and created only in an empty database.
 
-PostgreSQL adds a second barrier. The database itself hides rows from other
-workspaces, even if a query forgets its workspace filter. For example, a query
-for all companies in workspace A still returns only A's companies.
+PostgreSQL adds a second barrier, row-level security. The database itself hides
+rows from other workspaces, even if a query forgets its workspace filter. For
+example, a query for all companies in workspace A still returns only A's companies.
+
+Aurora DSQL has no row-level security, so it lacks this second barrier. There,
+isolation is the application's job: the workspace filter in each query is what
+keeps one customer from reading another's data. Foreign keys still stop a record
+from pointing at another workspace's record.
+
+### Connecting to Aurora DSQL
+
+`DATABASE_URL` must be exactly
+`dsql://<role>@<cluster>.dsql.<region>.on.aws/postgres`. A password, port, query
+string or other host is refused.
+
+| Role | Used by |
+| --- | --- |
+| `crm_app` | The CRM. It refuses to start with any other role. |
+| `crm_operator` | Hosting control. It refuses to start with any other role. |
+| `admin` | Database setup only, to create the schema. |
+
+- Each new connection signs in with a new IAM token, using the standard AWS
+  credential chain. The region comes from the endpoint.
+- The CRM and hosting control should run as separate IAM roles. Each needs
+  `dsql:DbConnect` and a mapping to its own database role. Setup needs
+  `dsql:DbConnectAdmin`.
+- TLS certificates are always verified.
+- Connections are replaced after 50 minutes, because DSQL ends them at 60.
+- The token signer, `@aws-sdk/dsql-signer`, is an optional dependency. It is
+  loaded only for a `dsql://` URL.
+
+### Deleting a workspace on Aurora DSQL
+
+SQLite and PostgreSQL delete a workspace in one transaction. A DSQL transaction can
+change at most 3,000 rows, so hosting control deletes in steps there:
+
+1. The first request freezes the workspace and answers `202`. Its users are locked
+   out, and the freeze cannot be undone.
+2. The caller repeats the same request with the same idempotency key. Each repeat
+   removes a limited number of rows and answers `202` while any are left.
+3. The last request removes the workspace itself and answers `204`. Repeating it
+   with the same key returns `204` again.
+
+An interrupted deletion continues from the rows that are left. Nothing continues it
+in the background, so the caller must keep going until it gets `204`.
+
+### What has been tested on Aurora DSQL
+
+These were checked on a development cluster:
+
+- schema setup, and running the CRM;
+- sign-in, concurrent changes and transactions;
+- deleting a workspace of 4,000 rows and repeating the finished request, while a
+  second workspace of 1,000 rows stayed intact.
+
+CI has no DSQL cluster. These checks do not cover production load, failover or
+long-term operation.
 
 ## Alternatives and trade-offs
 
@@ -47,8 +104,10 @@ for all companies in workspace A still returns only A's companies.
   and take turns, so database transactions must not wait on network calls.
 - The SQLite file must stay on a local Linux filesystem. The web process and a
   separate MCP process can share it on the same host.
-- `data.backup` works for a SQLite file with one workspace. PostgreSQL operators
-  must make their own backups.
+- Aurora DSQL needs its own [schema file](../../packages/db/src/pg/schema.dsql.sql),
+  so a schema change must be made there too.
+- `data.backup` works for a SQLite file with one workspace. PostgreSQL and Aurora
+  DSQL operators must make their own backups.
 - There is no in-place schema upgrade yet. The
   [contributing guide](../../CONTRIBUTING.md) requires one with the first schema
   change after 1.0.0.
@@ -63,6 +122,12 @@ for all companies in workspace A still returns only A's companies.
   [schema](../../packages/db/src/schema-sql.ts)
 - PostgreSQL: [transactions](../../packages/db/src/pg/tx.ts),
   [schema and row rules](../../packages/db/src/pg/schema.sql)
+- Aurora DSQL: [connection](../../packages/db/src/pg/dsql.ts),
+  [schema setup](../../packages/db/src/pg/dsql-init.ts),
+  [workspace deletion](../../packages/db/src/pg/dsql-delete.ts),
+  [connection tests](../../packages/db/test/dsql.test.ts),
+  [isolation tests](../../packages/db/test/dsql-isolation.test.ts) and
+  [deletion tests](../../packages/hosting-control/test/dsql-delete.test.ts)
 - [Database selection tests](../../packages/db/test/runtime-select.test.ts),
   [shared sign-in tests](../../packages/db/test/identity-contract.test.ts) and
   [PostgreSQL isolation tests](../../packages/db/test/pg-isolation.test.ts)

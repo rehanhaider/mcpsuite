@@ -9,20 +9,85 @@
  * rolls back together. Other requests never see it: the store is scoped to
  * the call chain, not to the handle.
  *
- * Workspace context: the transaction installs `app.workspace_id` (the
- * transaction-local GUC every RLS policy reads) the first time something in it
- * needs a workspace. Identity flows start before the workspace is known — a
- * login discovers it — so a transaction may begin without one and bind it
- * later. Once bound it can never change: a request cannot act on two
- * workspaces in one transaction.
+ * Workspace context: a transaction is bound to a workspace the first time
+ * something in it needs one. Identity flows start before the workspace is
+ * known — a login discovers it — so a transaction may begin without one and
+ * bind it later. Once bound it can never change: a request cannot act on two
+ * workspaces in one transaction. What binding does depends on the database:
+ *
+ *   - PostgreSQL: it installs `app.workspace_id`, the transaction-local GUC
+ *     every RLS policy reads.
+ *   - Aurora DSQL has no RLS, so the explicit workspace predicate in every
+ *     statement is the barrier. A workspace is deleted there in many
+ *     transactions, so binding reads its row FOR KEY SHARE and refuses one
+ *     marked `deleting`. One that does not exist yet binds: provisioning
+ *     inserts the row in the transaction it bound. Whoever sets `deleting`
+ *     must hold the row FOR UPDATE; a plain update of a non-key column does
+ *     not conflict with KEY SHARE, and would let a transaction that is
+ *     already bound commit afterwards.
+ *
+ * Aurora DSQL never waits on a lock. The loser of a conflict fails with
+ * SQLSTATE 40001, usually at COMMIT, and the outermost transaction runs again
+ * from the start. Everything passed to inPgTransaction must therefore do
+ * database work only; email and other effects belong after it returns.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { sql } from "drizzle-orm";
+import { OpError } from "@mcpsuite/core";
 import type { PgDb } from "./repositories.ts";
+
+/** What one attempt at the outermost transaction knows; its savepoints share it. */
+interface Attempt {
+  workspaceId: string | null;
+  /** The first serialization failure seen, even if the caller caught it. */
+  conflict: unknown;
+}
 
 interface Ambient {
   x: PgDb;
-  workspaceId: string | null;
+  attempt: Attempt;
+  /** The binding as far as this scope's statements; undone with its savepoint. */
+  bound: Promise<void> | null;
+}
+
+/** Aurora DSQL only: the workspace is being permanently deleted; nothing may read or write it. */
+export class WorkspaceDeletingError extends OpError {
+  constructor() {
+    super("not_found", "This workspace is being deleted");
+  }
+}
+
+const dsqlHandles = new WeakSet<object>();
+
+/** Declare that a database handle is connected to Aurora DSQL. */
+export function markDsql(db: PgDb): void {
+  dsqlHandles.add(db);
+}
+
+export function isDsql(db: PgDb): boolean {
+  return dsqlHandles.has(db);
+}
+
+const DSQL_MAX_ATTEMPTS = 3;
+
+/** Drizzle wraps driver errors, so the SQLSTATE may sit on any cause. */
+function isSerializationFailure(error: unknown): boolean {
+  let current = error as { code?: unknown; cause?: unknown } | null | undefined;
+  for (let depth = 0; current && depth < 8; depth += 1) {
+    if (current.code === "40001") return true;
+    current = current.cause as typeof current;
+  }
+  return false;
+}
+
+/** Run fn, remembering a serialization failure for the outermost transaction. */
+async function noting<T>(attempt: Attempt, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (error) {
+    if (isSerializationFailure(error)) attempt.conflict ??= error;
+    throw error;
+  }
 }
 
 const stores = new WeakMap<object, AsyncLocalStorage<Ambient>>();
@@ -36,13 +101,54 @@ function storeFor(db: PgDb): AsyncLocalStorage<Ambient> {
   return store;
 }
 
-async function bindWorkspace(ambient: Ambient, workspaceId: string): Promise<void> {
-  if (ambient.workspaceId === workspaceId) return;
-  if (ambient.workspaceId !== null) {
+async function enterWorkspace(x: PgDb, dsql: boolean, workspaceId: string): Promise<void> {
+  if (!dsql) {
+    await x.execute(sql`select set_config('app.workspace_id', ${workspaceId}, true)`);
+    return;
+  }
+  const result = (await x.execute(
+    sql`SELECT deleting FROM crm.workspaces WHERE id = ${workspaceId}::uuid FOR KEY SHARE`,
+  )) as unknown as { rows: Array<{ deleting: boolean }> };
+  if (result.rows[0]?.deleting) throw new WorkspaceDeletingError();
+}
+
+async function bindWorkspace(db: PgDb, ambient: Ambient, workspaceId: string): Promise<void> {
+  const { attempt } = ambient;
+  if (attempt.workspaceId !== null && attempt.workspaceId !== workspaceId) {
     throw new Error("A transaction is bound to one workspace and cannot switch to another");
   }
-  await ambient.x.execute(sql`select set_config('app.workspace_id', ${workspaceId}, true)`);
-  ambient.workspaceId = workspaceId;
+  // Claimed before the first await, so a parallel call cannot bind another.
+  attempt.workspaceId = workspaceId;
+  ambient.bound ??= enterWorkspace(ambient.x, isDsql(db), workspaceId);
+  await ambient.bound;
+}
+
+/** Open the outermost transaction; on Aurora DSQL, run it again when it loses a conflict. */
+async function openTransaction<T>(db: PgDb, workspaceId: string | null, fn: (x: PgDb) => Promise<T>): Promise<T> {
+  const dsql = isDsql(db);
+  for (let tries = 1; ; tries += 1) {
+    const attempt: Attempt = { workspaceId: null, conflict: undefined };
+    try {
+      return await db.transaction((txx) => {
+        const opened: Ambient = { x: txx as unknown as PgDb, attempt, bound: null };
+        return storeFor(db).run(opened, async () => {
+          if (workspaceId !== null) await bindWorkspace(db, opened, workspaceId);
+          const result = await fn(opened.x);
+          // A savepoint does not clear a serialization failure on DSQL, so
+          // the result of a caller that caught one must not stand.
+          if (dsql && attempt.conflict !== undefined) throw attempt.conflict;
+          return result;
+        });
+      });
+    } catch (error) {
+      if (!dsql) throw error;
+      // A later statement may have failed only because of the conflict.
+      const conflict = attempt.conflict ?? (isSerializationFailure(error) ? error : undefined);
+      if (conflict === undefined) throw error;
+      if (tries >= DSQL_MAX_ATTEMPTS) throw conflict;
+      await new Promise((resolve) => setTimeout(resolve, 20 * tries + Math.random() * 50));
+    }
+  }
 }
 
 /**
@@ -51,18 +157,11 @@ async function bindWorkspace(ambient: Ambient, workspaceId: string): Promise<voi
  * runs (joining a transaction bound to a different workspace throws).
  */
 export function inPgTransaction<T>(db: PgDb, workspaceId: string | null, fn: (x: PgDb) => Promise<T>): Promise<T> {
-  const store = storeFor(db);
-  const ambient = store.getStore();
-  if (ambient) {
-    return (async () => {
-      if (workspaceId !== null) await bindWorkspace(ambient, workspaceId);
-      return fn(ambient.x);
-    })();
-  }
-  return db.transaction(async (txx) => {
-    const opened: Ambient = { x: txx as unknown as PgDb, workspaceId: null };
-    if (workspaceId !== null) await bindWorkspace(opened, workspaceId);
-    return store.run(opened, () => fn(opened.x));
+  const ambient = storeFor(db).getStore();
+  if (!ambient) return openTransaction(db, workspaceId, fn);
+  return noting(ambient.attempt, async () => {
+    if (workspaceId !== null) await bindWorkspace(db, ambient, workspaceId);
+    return fn(ambient.x);
   });
 }
 
@@ -77,16 +176,22 @@ export function inPgTransaction<T>(db: PgDb, workspaceId: string | null, fn: (x:
 export function inPgNestedTransaction<T>(db: PgDb, workspaceId: string | null, fn: (x: PgDb) => Promise<T>): Promise<T> {
   const store = storeFor(db);
   const ambient = store.getStore();
-  if (!ambient) return inPgTransaction(db, workspaceId, fn);
-  return (async () => {
-    if (workspaceId !== null) await bindWorkspace(ambient, workspaceId);
-    return (ambient.x as unknown as { transaction<R>(f: (sp: unknown) => Promise<R>): Promise<R> }).transaction(
-      async (sp) => {
-        const scoped: Ambient = { x: sp as PgDb, workspaceId: ambient.workspaceId };
-        return store.run(scoped, () => fn(scoped.x));
-      },
-    );
-  })();
+  if (!ambient) return openTransaction(db, workspaceId, fn);
+  const { attempt } = ambient;
+  return noting(attempt, async () => {
+    if (workspaceId !== null) await bindWorkspace(db, ambient, workspaceId);
+    let scoped!: Ambient;
+    const result = await (
+      ambient.x as unknown as { transaction<R>(f: (sp: unknown) => Promise<R>): Promise<R> }
+    ).transaction((sp) => {
+      scoped = { x: sp as PgDb, attempt, bound: ambient.bound };
+      return store.run(scoped, () => noting(attempt, () => fn(scoped.x)));
+    });
+    // Released: a binding made inside now holds for the outer scope too. A
+    // rollback undid it, so the outer scope would enter the workspace again.
+    ambient.bound ??= scoped.bound;
+    return result;
+  });
 }
 
 /**
@@ -96,5 +201,5 @@ export function inPgNestedTransaction<T>(db: PgDb, workspaceId: string | null, f
 export async function bindAmbientWorkspace(db: PgDb, workspaceId: string): Promise<void> {
   const ambient = storeFor(db).getStore();
   if (!ambient) throw new Error("bindAmbientWorkspace needs an open transaction");
-  await bindWorkspace(ambient, workspaceId);
+  await noting(ambient.attempt, () => bindWorkspace(db, ambient, workspaceId));
 }

@@ -2,7 +2,7 @@
  * The hosting-control data interface: everything the private hosting control
  * API (packages/hosting-control) reads and writes, as narrow operations with
  * one implementation per database adapter — SQLite (./sqlite-hosting.ts) and
- * PostgreSQL (./pg/hosting.ts). Hosting control keeps the business rules
+ * PostgreSQL (./pg/hosting.ts), which also serves Aurora DSQL. Hosting control keeps the business rules
  * (versions, eligibility, error codes, idempotency, one-time-code handling)
  * and never touches a database handle.
  *
@@ -13,7 +13,8 @@
  *
  * Workspace scope: every operation that names a workspace runs bound to it.
  * On PostgreSQL that installs the workspace as the transaction's row-level
- * security context (a transaction can never switch workspaces). Receipts and
+ * security context (a transaction can never switch workspaces). DSQL has no
+ * row-level security, so every statement also names its workspace. Receipts and
  * the service audit are hosting-control's own records and are not
  * workspace-bound: a receipt is read before any target is known. The outbox is
  * workspace-bound except for the sweep's list of pending deliveries.
@@ -21,7 +22,7 @@
 import type { AuthCodePurpose } from "./openauth.ts";
 import type { IdentityStore } from "./identity.ts";
 import { openDatabase, resolveDbPath } from "./connection.ts";
-import { isPostgresUrl, isSqliteFileUrl, unsupportedDatabaseUrl } from "./runtime.ts";
+import { isDsqlUrl, isPostgresUrl, isSqliteFileUrl, unsupportedDatabaseUrl } from "./runtime.ts";
 import { createSqliteHostingStore } from "./sqlite-hosting.ts";
 
 export interface Receipt {
@@ -82,8 +83,49 @@ export interface HostedMember {
   hasPassword: boolean;
 }
 
+export interface StagedDeletionRequest {
+  workspaceId: string;
+  idempotencyKey: string;
+  action: string;
+  requestHash: string;
+  /** One-way hash of the workspace id, all that remains of it afterwards. */
+  targetHash: string;
+  requestId: string;
+}
+
+/**
+ * Permanent deletion over several requests, for a database whose transactions
+ * are too small to remove a workspace at once (./pg/dsql-delete.ts). The caller
+ * repeats the same request until `complete` succeeds. Unlike the rest of the
+ * store, all but `isDeleting` open their own transactions and never join the
+ * caller's.
+ */
+export interface StagedDeletion {
+  /** Whether the workspace is on its way out. That is never undone. */
+  isDeleting(workspaceId: string): Promise<boolean>;
+  /**
+   * Claim the key and mark the workspace, together with `audit`.
+   *   frozen    this call marked it;
+   *   claimed   nothing to mark: absent, or being deleted under another key;
+   *   existing  the key was used before, by this request or a different one.
+   */
+  begin(
+    request: StagedDeletionRequest,
+    audit: ServiceAuditInput,
+  ): Promise<{ state: "frozen" | "claimed" } | { state: "existing"; receipt: Receipt }>;
+  /** Remove a bounded number of rows. True when none are left. */
+  drain(request: StagedDeletionRequest): Promise<boolean>;
+  /** Remove the workspace row, complete the receipt and write the audit together. */
+  complete(
+    request: StagedDeletionRequest,
+    audit: (existed: boolean) => ServiceAuditInput,
+  ): Promise<{ state: "completed" | "remaining" } | { state: "existing"; receipt: Receipt }>;
+}
+
 export interface HostingStore {
-  readonly adapter: "sqlite" | "postgres";
+  readonly adapter: "sqlite" | "postgres" | "dsql";
+  /** Present only where `deleteWorkspace` cannot be one transaction (Aurora DSQL). */
+  readonly stagedDeletion?: StagedDeletion;
   /** Code issuance, credential and subject lookups — same transaction scope. */
   readonly identity: IdentityStore;
   withTransaction<T>(fn: () => Promise<T>): Promise<T>;
@@ -172,16 +214,17 @@ export interface HostingStore {
    * whose only membership it was, their sessions, and the workspace row
    * (PostgreSQL also purges those users' issuer credentials). Hosting-control's
    * own rows are handled by the caller. Returns false when the workspace did
-   * not exist.
+   * not exist. Throws where `stagedDeletion` is the way to delete.
    */
   deleteWorkspace(workspaceId: string): Promise<boolean>;
 }
 
 /**
  * The hosting store for this process, chosen from DATABASE_URL with the same
- * rules as the CRM runtime: postgresql:// → PostgreSQL, unset or file: → the
- * SQLite file. On PostgreSQL the URL must carry hosting control's own
- * `crm_operator` login — never the CRM's `crm_app`, never a superuser.
+ * rules as the CRM runtime: postgresql:// → PostgreSQL, dsql:// → Aurora DSQL,
+ * unset or file: → the SQLite file. On PostgreSQL and DSQL the URL must carry
+ * hosting control's own `crm_operator` login — never the CRM's `crm_app`, never
+ * a superuser. DSQL refuses any other role here.
  */
 export async function createHostingStoreFromEnv(
   env: NodeJS.ProcessEnv = process.env,
@@ -191,6 +234,10 @@ export async function createHostingStoreFromEnv(
     // Lazy import: the SQLite default never loads the pg adapter's modules.
     const { connectPgHostingStore } = await import("./pg/hosting.ts");
     return connectPgHostingStore(url);
+  }
+  if (url && isDsqlUrl(url)) {
+    const { connectDsqlHostingStore } = await import("./pg/hosting.ts");
+    return connectDsqlHostingStore(url);
   }
   if (url && !isSqliteFileUrl(url)) throw unsupportedDatabaseUrl(url);
   const db = openDatabase(resolveDbPath(env));

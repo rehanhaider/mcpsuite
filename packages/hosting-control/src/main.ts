@@ -7,7 +7,9 @@
  *   HC_PORT                   default 8787
  *   DATABASE_URL              postgresql://… → the PostgreSQL adapter, connected
  *                             with hosting control's OWN crm_operator credential
- *                             (never crm_app, never a superuser); unset or file: →
+ *                             (never crm_app, never a superuser);
+ *                             dsql://crm_operator@<cluster>.dsql.<region>.on.aws/postgres
+ *                             → Aurora DSQL, signed in with IAM; unset or file: →
  *                             the shared CRM SQLite file (DB_PATH, mise sets it)
  *   MCPSUITE_AUTH_DELIVERY_URL    hosted mode: setup/reset codes POST here and
  *                             never appear in responses or logs; unset =

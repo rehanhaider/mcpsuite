@@ -12,7 +12,11 @@
  * hosting.pending_auth_deliveries(). All SQL is fixed statements with bound
  * parameters.
  *
- * Permanent deletion purges each member's issuer credentials
+ * Aurora DSQL runs the same statements without row-level security, so each one
+ * also names its workspace. DSQL offers only FOR UPDATE and FOR KEY SHARE, and
+ * deletes a workspace in stages (./dsql-delete.ts).
+ *
+ * On PostgreSQL permanent deletion purges each member's issuer credentials
  * (purgeIssuerIdentity), then deletes the workspace row; every
  * workspace-owned table, the users, their sessions and codes, the access
  * state and the outbox cascade from it (schema.sql foreign keys).
@@ -20,12 +24,13 @@
 import { sql, type SQL } from "drizzle-orm";
 import { DEFAULT_WORKSPACE_SETTINGS, newId, nowIso } from "@mcpsuite/core";
 import { DEFAULT_DEAL_STAGES, DEFAULT_ENGAGEMENT_STAGES } from "../bootstrap.ts";
-import type { AccessState, HostedMember, HostingStore, OutboxRow, Receipt } from "../hosting.ts";
+import type { AccessState, HostedMember, HostingStore, OutboxRow, Receipt, ServiceAuditInput } from "../hosting.ts";
 import type { IdentityStore } from "../identity.ts";
 import { redactDatabaseUrl } from "../runtime.ts";
 import { createPgIdentity, purgeIssuerIdentity } from "./identity.ts";
-import { connectPg, type PgDb } from "./repositories.ts";
-import { inPgNestedTransaction, inPgTransaction } from "./tx.ts";
+import { createDsqlDeletion, type DsqlDeletionOptions } from "./dsql-delete.ts";
+import { connectPg, type PgDb, type PgHandle } from "./repositories.ts";
+import { inPgNestedTransaction, inPgTransaction, isDsql } from "./tx.ts";
 
 const NIL_UUID = "00000000-0000-0000-0000-000000000000";
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
@@ -98,7 +103,8 @@ const mapMember = (row: MemberRow): HostedMember => ({
 
 const MEMBER_COLUMNS = sql`u.id, u.email, u.status, u.disabled_at, (u.password_hash IS NOT NULL) AS has_password`;
 
-export function createPgHostingStore(db: PgDb, options: { identity?: IdentityStore } = {}): HostingStore {
+export function createPgHostingStore(db: PgDb, options: { identity?: IdentityStore; deletion?: DsqlDeletionOptions } = {}): HostingStore {
+  const dsql = isDsql(db);
   const identity = options.identity ?? createPgIdentity(db);
   /** The request's transaction: unbound, or bound to one workspace. */
   const inTx = <T>(workspaceId: string | null, fn: (x: PgDb) => Promise<T>): Promise<T> =>
@@ -108,6 +114,19 @@ export function createPgHostingStore(db: PgDb, options: { identity?: IdentitySto
     rows<ReceiptRow>(x, sql`SELECT * FROM hosting.idempotency_receipts WHERE idempotency_key = ${key}`).then(([r]) =>
       r ? mapReceipt(r) : null,
     );
+
+  const insertAudit = async (x: PgDb, a: ServiceAuditInput): Promise<void> => {
+    await rows(
+      x,
+      sql`INSERT INTO hosting.service_audit
+          (id, request_id, idempotency_key, action, method, path, workspace_id, target_hash, reason,
+           service_identity, result_code, http_status, retryable, product_version, started_at, completed_at)
+        VALUES (${a.id}::uuid, ${a.requestId}, ${a.idempotencyKey}, ${a.action}, ${a.method}, ${a.path},
+                ${a.workspaceId}, ${a.targetHash}, ${a.reason}, ${a.serviceIdentity}, ${a.resultCode},
+                ${a.httpStatus}, ${a.retryable}, ${a.productVersion}, ${a.startedAt}::timestamptz,
+                ${a.completedAt}::timestamptz)`,
+    );
+  };
 
   const seedPipeline = async (
     x: PgDb,
@@ -133,8 +152,9 @@ export function createPgHostingStore(db: PgDb, options: { identity?: IdentitySto
   };
 
   return {
-    adapter: "postgres",
+    adapter: dsql ? "dsql" : "postgres",
     identity,
+    ...(dsql ? { stagedDeletion: createDsqlDeletion(db, { getReceipt, insertAudit }, options.deletion) } : {}),
     withTransaction: (fn) => identity.withTransaction(fn),
 
     // The schema is applied at deployment (./init.ts); hosting control only
@@ -165,7 +185,10 @@ export function createPgHostingStore(db: PgDb, options: { identity?: IdentitySto
         if (inserted.length === 1) return { started: true as const };
         const receipt = await getReceipt(x, idempotencyKey);
         if (!receipt) return { started: true as const }; // deleted between statements; treat as claimed
-        if (receipt.state === "pending") {
+        // A staged deletion stays pending between requests, so on DSQL a
+        // different request must never take over its key.
+        const sameRequest = receipt.action === action && receipt.requestHash === requestHash;
+        if (receipt.state === "pending" && (sameRequest || !dsql)) {
           const age = Date.now() - Date.parse(receipt.createdAt);
           if (Number.isFinite(age) && age > PENDING_TAKEOVER_MS) {
             const takeover = await rows(
@@ -200,19 +223,7 @@ export function createPgHostingStore(db: PgDb, options: { identity?: IdentitySto
     getReceipt: (idempotencyKey) => inTx(null, (x) => getReceipt(x, idempotencyKey)),
 
     // --- service audit ----------------------------------------------------
-    writeAudit: (a) =>
-      inTx(null, async (x) => {
-        await rows(
-          x,
-          sql`INSERT INTO hosting.service_audit
-                (id, request_id, idempotency_key, action, method, path, workspace_id, target_hash, reason,
-                 service_identity, result_code, http_status, retryable, product_version, started_at, completed_at)
-              VALUES (${a.id}::uuid, ${a.requestId}, ${a.idempotencyKey}, ${a.action}, ${a.method}, ${a.path},
-                      ${a.workspaceId}, ${a.targetHash}, ${a.reason}, ${a.serviceIdentity}, ${a.resultCode},
-                      ${a.httpStatus}, ${a.retryable}, ${a.productVersion}, ${a.startedAt}::timestamptz,
-                      ${a.completedAt}::timestamptz)`,
-        );
-      }),
+    writeAudit: (entry) => inTx(null, (x) => insertAudit(x, entry)),
     redactAudit: (workspaceId) =>
       inTx(null, async (x) => {
         await rows(x, sql`UPDATE hosting.service_audit SET workspace_id = NULL WHERE workspace_id = ${workspaceId}`);
@@ -235,14 +246,21 @@ export function createPgHostingStore(db: PgDb, options: { identity?: IdentitySto
           x,
           sql`UPDATE hosting.auth_delivery_outbox
               SET state = ${state}, attempts = attempts + 1, last_error = ${lastError ?? null}, updated_at = ${nowIso()}::timestamptz
-              WHERE id = ${uid(id)}::uuid`,
+              WHERE workspace_id = ${uid(workspaceId)}::uuid AND id = ${uid(id)}::uuid`,
         );
       }),
     listPendingOutbox: () =>
       inTx(null, async (x) => {
         const found = await rows<{ id: string; workspace_id: string; user_id: string; purpose: string; attempts: number }>(
           x,
-          sql`SELECT id, workspace_id, user_id, purpose, attempts FROM hosting.pending_auth_deliveries()`,
+          // DSQL also skips workspaces on their way out: their members get no more codes.
+          dsql
+            ? sql`SELECT o.id, o.workspace_id, o.user_id, o.purpose, o.attempts
+                  FROM hosting.auth_delivery_outbox o
+                  JOIN crm.workspaces w ON w.id = o.workspace_id
+                  WHERE o.state = 'pending' AND NOT w.deleting
+                  ORDER BY o.created_at`
+            : sql`SELECT id, workspace_id, user_id, purpose, attempts FROM hosting.pending_auth_deliveries()`,
         );
         return found.map(
           (r): OutboxRow => ({
@@ -309,12 +327,15 @@ export function createPgHostingStore(db: PgDb, options: { identity?: IdentitySto
     // READ COMMITTED lets two requests read the same version and both write;
     // the row lock makes the second wait for the first to commit. NO KEY
     // UPDATE conflicts with itself but not with the key-share locks foreign
-    // key checks take, so CRM inserts into the workspace are not blocked.
+    // key checks take, so CRM inserts into the workspace are not blocked. DSQL
+    // has only FOR UPDATE, which makes such an insert retry instead.
     lockWorkspace: (workspaceId) =>
       inTx(workspaceId, async (x) => {
         const found = await rows(
           x,
-          sql`SELECT 1 FROM crm.workspaces WHERE id = ${uid(workspaceId)}::uuid FOR NO KEY UPDATE`,
+          sql`SELECT 1 FROM crm.workspaces WHERE id = ${uid(workspaceId)}::uuid ${
+            dsql ? sql`AND NOT deleting FOR UPDATE` : sql`FOR NO KEY UPDATE`
+          }`,
         );
         return found.length === 1;
       }),
@@ -366,7 +387,8 @@ export function createPgHostingStore(db: PgDb, options: { identity?: IdentitySto
           x,
           sql`SELECT ${MEMBER_COLUMNS} FROM crm.users u
               JOIN crm.memberships m ON m.user_id = u.id AND m.workspace_id = u.workspace_id
-              WHERE m.role = 'owner'`,
+              WHERE u.workspace_id = ${uid(workspaceId)}::uuid AND m.workspace_id = ${uid(workspaceId)}::uuid
+                AND m.role = 'owner'`,
         );
         return row ? mapMember(row) : null;
       }),
@@ -378,7 +400,7 @@ export function createPgHostingStore(db: PgDb, options: { identity?: IdentitySto
           x,
           sql`SELECT ${MEMBER_COLUMNS} FROM crm.users u
               JOIN crm.memberships m ON m.user_id = u.id AND m.workspace_id = u.workspace_id
-              WHERE ${where}`,
+              WHERE u.workspace_id = ${uid(workspaceId)}::uuid AND m.workspace_id = ${uid(workspaceId)}::uuid AND ${where}`,
         );
         return row ? mapMember(row) : null;
       }),
@@ -386,9 +408,14 @@ export function createPgHostingStore(db: PgDb, options: { identity?: IdentitySto
       inTx(workspaceId, async (x) => {
         await rows(
           x,
-          sql`UPDATE crm.memberships SET role = 'admin' WHERE role = 'owner' AND user_id <> ${uid(targetUserId)}::uuid`,
+          sql`UPDATE crm.memberships SET role = 'admin'
+              WHERE workspace_id = ${uid(workspaceId)}::uuid AND role = 'owner' AND user_id <> ${uid(targetUserId)}::uuid`,
         );
-        await rows(x, sql`UPDATE crm.memberships SET role = 'owner' WHERE user_id = ${uid(targetUserId)}::uuid`);
+        await rows(
+          x,
+          sql`UPDATE crm.memberships SET role = 'owner'
+              WHERE workspace_id = ${uid(workspaceId)}::uuid AND user_id = ${uid(targetUserId)}::uuid`,
+        );
       }),
     workspaceAuditEvent: (workspaceId, operation, summary, meta) =>
       inTx(workspaceId, async (x) => {
@@ -403,11 +430,16 @@ export function createPgHostingStore(db: PgDb, options: { identity?: IdentitySto
       }),
     memberForDelivery: (workspaceId, userId) =>
       inTx(workspaceId, async (x) => {
-        const [row] = await rows<MemberRow>(x, sql`SELECT ${MEMBER_COLUMNS} FROM crm.users u WHERE u.id = ${uid(userId)}::uuid`);
+        const [row] = await rows<MemberRow>(
+          x,
+          sql`SELECT ${MEMBER_COLUMNS} FROM crm.users u
+              WHERE u.workspace_id = ${uid(workspaceId)}::uuid AND u.id = ${uid(userId)}::uuid`,
+        );
         return row ? mapMember(row) : null;
       }),
     deleteWorkspace: (workspaceId) =>
       inTx(workspaceId, async (x) => {
+        if (dsql) throw new Error("Aurora DSQL deletes a workspace in stages: use stagedDeletion");
         const found = await rows(x, sql`SELECT 1 FROM crm.workspaces WHERE id = ${uid(workspaceId)}::uuid FOR UPDATE`);
         if (found.length === 0) return false;
         const members = await rows<{ email: string; auth_subject: string | null }>(
@@ -426,13 +458,27 @@ export function createPgHostingStore(db: PgDb, options: { identity?: IdentitySto
  * login; the connection is checked once so a bad URL fails at startup.
  */
 export async function connectPgHostingStore(databaseUrl: string): Promise<{ store: HostingStore; close(): Promise<void> }> {
-  const handle = await connectPg({ databaseUrl });
+  return openStore(await connectPg({ databaseUrl }), databaseUrl, "PostgreSQL");
+}
+
+/** The same store over Aurora DSQL: dsql://crm_operator@<endpoint>/postgres, signed in with IAM. */
+export async function connectDsqlHostingStore(databaseUrl: string): Promise<{ store: HostingStore; close(): Promise<void> }> {
+  const { connectDsql, parseDsqlUrl } = await import("./dsql.ts");
+  parseDsqlUrl(databaseUrl, "crm_operator");
+  return openStore(await connectDsql(databaseUrl), databaseUrl, "Aurora DSQL");
+}
+
+async function openStore(
+  handle: PgHandle,
+  databaseUrl: string,
+  server: string,
+): Promise<{ store: HostingStore; close(): Promise<void> }> {
   try {
     await handle.pool.query("select 1");
   } catch (cause) {
     await handle.close().catch(() => {});
     throw new Error(
-      `Cannot reach PostgreSQL for DATABASE_URL (${redactDatabaseUrl(databaseUrl)}): ` +
+      `Cannot reach ${server} for DATABASE_URL (${redactDatabaseUrl(databaseUrl)}): ` +
         (cause instanceof Error ? cause.message : String(cause)),
       { cause },
     );
