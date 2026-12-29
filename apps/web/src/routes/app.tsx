@@ -1,6 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
-import { createFileRoute, Outlet, redirect } from "@tanstack/react-router";
+import { createFileRoute, Outlet, redirect, useRouter } from "@tanstack/react-router";
+import { useEffect } from "react";
 import { AppShell } from "~/components/AppShell.tsx";
+import { useAccessExpired } from "~/lib/access-expiry.ts";
 import { safeLoginRedirect } from "~/lib/login-redirect.ts";
 import { whoamiQuery } from "~/routes/__root.tsx";
 
@@ -20,10 +22,23 @@ export const Route = createFileRoute("/app")({
 
 function AppLayout() {
   const { auth: loadedAuth } = Route.useRouteContext();
-  const auth = useQuery(whoamiQuery).data ?? loadedAuth;
+  const router = useRouter();
+  const { data, refetch } = useQuery(whoamiQuery);
+  // null means signed out; only a missing answer falls back to the loaded one.
+  const auth = data === undefined ? loadedAuth : data;
+  const signedOut = auth === null;
+  const expired = useAccessExpired(auth?.workspace.id, auth?.access, refetch);
+
+  // Runs `beforeLoad` again, which redirects to the login page.
+  useEffect(() => {
+    if (signedOut) void router.invalidate();
+  }, [signedOut, router]);
+
+  if (signedOut) return null;
   // Hosted access gate: a locked workspace renders only the notice — no
   // sidebar, no routes, no CRM data (the server refuses operations anyway).
-  if (auth?.access?.mode === "locked") return <WorkspaceLocked />;
+  // Expiry locks an open page at once, without waiting for the server.
+  if (expired || auth?.access?.mode === "locked") return <WorkspaceLocked />;
   return (
     <AppShell>
       <Outlet />

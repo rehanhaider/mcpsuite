@@ -11,7 +11,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 // The runtime opens DB_PATH lazily on first use — point it at a temp file,
 // and keep adapter selection on SQLite, before any handler runs.
@@ -22,6 +22,7 @@ delete process.env.DATABASE_URL;
 import { closeDb, createSession, getRuntime } from "@mcpsuite/db";
 import { Route as OpsRoute } from "../src/routes/api.ops.$name.ts";
 import { Route as MeRoute } from "../src/routes/api.me.ts";
+import { MAX_TIMEOUT_MS, watchAccessExpiry } from "../src/lib/access-expiry.ts";
 
 type Handler = (ctx: { request: Request; params: Record<string, string> }) => Promise<Response>;
 
@@ -135,5 +136,99 @@ describe("web hosted access enforcement", () => {
     const me = await callMe();
     expect(me.json.accessMode).toBe("locked");
     expect(me.json.accessExpiresAt).toBe(past);
+  });
+});
+
+describe("open page access expiry", () => {
+  const start = Date.parse("2026-01-01T00:00:00.000Z");
+  const at = (ms: number) => new Date(start + ms).toISOString();
+  let doc: EventTarget;
+  let win: EventTarget;
+  let onExpired: ReturnType<typeof vi.fn<() => void>>;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ now: start });
+    doc = new EventTarget();
+    win = new EventTarget();
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("window", win);
+    onExpired = vi.fn<() => void>();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("fires once, exactly at the deadline", () => {
+    watchAccessExpiry(at(60_000), onExpired);
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(59_999);
+    expect(onExpired).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(onExpired).toHaveBeenCalledTimes(1);
+
+    // Nothing is left behind to fire again.
+    expect(vi.getTimerCount()).toBe(0);
+    doc.dispatchEvent(new Event("visibilitychange"));
+    win.dispatchEvent(new Event("pageshow"));
+    expect(onExpired).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels the old deadline when a new one replaces it", () => {
+    const stop = watchAccessExpiry(at(1_000), onExpired);
+    stop();
+    expect(vi.getTimerCount()).toBe(0);
+
+    const onExtendedExpired = vi.fn<() => void>();
+    watchAccessExpiry(at(5_000), onExtendedExpired);
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(4_999);
+    doc.dispatchEvent(new Event("visibilitychange"));
+    win.dispatchEvent(new Event("pageshow"));
+    expect(vi.getTimerCount()).toBe(1);
+    expect(onExpired).not.toHaveBeenCalled();
+    expect(onExtendedExpired).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(onExpired).not.toHaveBeenCalled();
+    expect(onExtendedExpired).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits in steps for a deadline beyond the longest browser timeout", () => {
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    watchAccessExpiry(at(MAX_TIMEOUT_MS + 5_000), onExpired);
+    expect(setTimeoutSpy).toHaveBeenLastCalledWith(expect.any(Function), MAX_TIMEOUT_MS);
+    vi.advanceTimersByTime(MAX_TIMEOUT_MS);
+    expect(onExpired).not.toHaveBeenCalled();
+    expect(setTimeoutSpy).toHaveBeenLastCalledWith(expect.any(Function), 5_000);
+    vi.advanceTimersByTime(5_000);
+    expect(onExpired).toHaveBeenCalledTimes(1);
+    setTimeoutSpy.mockRestore();
+  });
+
+  it.each([
+    ["visibilitychange", () => doc],
+    ["pageshow", () => win],
+  ] as const)("catches up on %s after the tab was suspended", (event, target) => {
+    watchAccessExpiry(at(60_000), onExpired);
+    vi.setSystemTime(start + 3_600_000); // the clock moves, the paused timer does not
+    expect(onExpired).not.toHaveBeenCalled();
+    target().dispatchEvent(new Event(event));
+    expect(onExpired).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("fires at once for a deadline that has already passed", () => {
+    watchAccessExpiry(at(-1), onExpired);
+    expect(onExpired).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([null, "not a date"])("starts no timer or listener for %s (self-host has no deadline)", (expiresAt) => {
+    const listen = [vi.spyOn(doc, "addEventListener"), vi.spyOn(win, "addEventListener")];
+    watchAccessExpiry(expiresAt, onExpired)();
+    expect(vi.getTimerCount()).toBe(0);
+    for (const spy of listen) expect(spy).not.toHaveBeenCalled();
+    expect(onExpired).not.toHaveBeenCalled();
   });
 });
